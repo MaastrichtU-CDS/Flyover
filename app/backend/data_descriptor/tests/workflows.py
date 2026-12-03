@@ -69,6 +69,7 @@ RDF = frozenset(
 SHARED = frozenset(
     {
         # unit
+        "test_allowed_hosts.py",
         "test_convert_legacy_mapping.py",
         "test_loaders.py",
         "test_mapping_schema.py",
