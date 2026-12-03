@@ -186,6 +186,16 @@ An endpoint on `localhost` or `127.0.0.1` means the configured store with the re
 Flyover's container `localhost` is the container itself. Flyover never creates repositories: one the store lacks shows
 as unreachable in the strip.
 
+When the place a map names is not the store this installation is set up with, a small notice beside the store in the
+strip says so, with both addresses on hover:
+
+- **Not the configured store**: the map names a store on another server, and Flyover works there, so the store that
+  runs beside Flyover is not used.
+- **Not the configured repository**: the map names another repository on the configured store.
+- **Not the map's address**: the map names an address on this machine that is not the configured store's (another
+  port, say), and Flyover works on its configured store, with the map's repository. Flyover can tell only when it
+  knows where its users reach the store (`FLYOVER_RDF_STORE_PUBLIC_URL`, which `docker-compose.yml` sets).
+
 #### What a map may make Flyover reach
 
 A map decides where Flyover sends the data, and a map can come from anyone. Two lists, set by whoever installs Flyover,

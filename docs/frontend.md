@@ -35,7 +35,7 @@ app/frontend/
     │   └── SharePublishView.vue
     ├── components/                  # shared bits used across views
     │   ├── WorkflowSoonDialog.vue   # the pop-up of a workflow under development (OMOP, CSV)
-    │   ├── ProjectStatusBar.vue     # strip above the steps: the store and where it stands (waiting, connecting, connected...), the project, Exit RDF
+    │   ├── ProjectStatusBar.vue     # strip above the steps: the store and where it stands (waiting, connecting, connected...), a notice when the map names another place, the project, Exit RDF
     │   ├── StoreWait.vue            # what a page that needs the store shows in its place until Flyover has heard from the store
     │   ├── ProjectPicker.vue        # pop-up: the choices (open a project, create a JSON-LD, continue without one), then the map
     │   ├── MapUploadDialog.vue      # the question a step's map upload raises against the open project

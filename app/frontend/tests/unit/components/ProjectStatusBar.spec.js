@@ -189,6 +189,137 @@ describe('ProjectStatusBar', () => {
     )
   })
 
+  describe("when the project's map names another place than the installation's store", () => {
+    // The store the installation is set up with, as its users reach it.
+    const BESIDE = {
+      ...CONFIGURED,
+      url: 'http://localhost:7200/repositories/userRepo',
+      mapEndpoint: '',
+      mismatch: '',
+    }
+
+    // The notice's own hover, in the step tiles' style.
+    async function noticeTip(wrapper) {
+      const notice = wrapper.find('#statusbar-mismatch')
+      await notice.trigger('focusin')
+      const tip = wrapper.find('#statusbar-store [role="tooltip"]')
+      expect(notice.attributes('aria-describedby')).toBe(tip.attributes('id'))
+      return tip.text()
+    }
+
+    it('says nothing while the two agree', () => {
+      const { wrapper } = mountBar({
+        store: { ...BESIDE, mapEndpoint: BESIDE.url },
+        configuredStore: BESIDE,
+      })
+
+      expect(wrapper.find('#statusbar-mismatch').exists()).toBe(false)
+      expect(reads(wrapper.find('#statusbar-store'))).toBe(
+        'RDF store · userRepo · Connection to the store: Connected'
+      )
+    })
+
+    it('says beside the store that Flyover works on another server than the configured one', async () => {
+      const { wrapper } = mountBar({
+        store: {
+          kind: 'rdf-store',
+          repository: 'aya',
+          url: 'https://store.example.org/repositories/aya',
+          source: 'project',
+          note: '',
+          external: true,
+          mapEndpoint: 'https://store.example.org/repositories/aya',
+          mismatch: 'server',
+        },
+        configuredStore: BESIDE,
+      })
+      const notice = wrapper.find('#statusbar-mismatch')
+
+      // Between the store and its connection.
+      expect(reads(wrapper.find('#statusbar-store'))).toBe(
+        'RDF store · aya Not the configured store · Connection to the store: Connected'
+      )
+      expect(notice.attributes('role')).toBe('note')
+      // The keyboard reaches its explanation too.
+      expect(notice.attributes('tabindex')).toBe('0')
+      expect(notice.find('i').attributes('aria-hidden')).toBe('true')
+      expect(await noticeTip(wrapper)).toBe(
+        "The project's map names a store on another server than Flyover's configured one, and Flyover works on the map's.\n" +
+          'The map: https://store.example.org/repositories/aya\n' +
+          'Configured: http://localhost:7200/repositories/userRepo'
+      )
+    })
+
+    it('says that the repository is not the configured one', async () => {
+      const { wrapper } = mountBar({
+        store: {
+          ...BESIDE,
+          repository: 'aya',
+          url: 'http://localhost:7200/repositories/aya',
+          source: 'project',
+          mapEndpoint: 'http://localhost:7200/repositories/aya',
+          mismatch: 'repository',
+        },
+        configuredStore: BESIDE,
+      })
+
+      expect(wrapper.find('#statusbar-mismatch').text()).toBe('Not the configured repository')
+      expect(await noticeTip(wrapper)).toContain(
+        'The map: http://localhost:7200/repositories/aya\nConfigured: http://localhost:7200/repositories/userRepo'
+      )
+    })
+
+    it("says that Flyover does not work at the address the map wrote", async () => {
+      const { wrapper } = mountBar({
+        store: {
+          ...BESIDE,
+          repository: 'aya',
+          url: 'http://localhost:7200/repositories/aya',
+          source: 'project',
+          mapEndpoint: 'http://localhost:7201/repositories/aya',
+          mismatch: 'address',
+        },
+        configuredStore: BESIDE,
+      })
+
+      expect(wrapper.find('#statusbar-mismatch').text()).toBe("Not the map's address")
+      expect(await noticeTip(wrapper)).toContain(
+        'The map: http://localhost:7201/repositories/aya\nFlyover works on: http://localhost:7200/repositories/aya'
+      )
+    })
+
+    it('keeps its hover apart from the store\'s own', async () => {
+      const { wrapper } = mountBar({
+        store: {
+          ...BESIDE,
+          source: 'project',
+          mapEndpoint: 'http://localhost:7201/repositories/userRepo',
+          mismatch: 'address',
+        },
+        configuredStore: BESIDE,
+      })
+
+      expect(await tipOf(wrapper.find('#statusbar-store'))).toBe(
+        "http://localhost:7200/repositories/userRepo\nNamed by the open project's map."
+      )
+      await wrapper.find('#statusbar-store .hover-tip').trigger('mouseleave')
+      await wrapper.find('#statusbar-mismatch').trigger('focusin')
+      expect(wrapper.findAll('#statusbar-store [role="tooltip"]')).toHaveLength(1)
+      await wrapper.find('#statusbar-mismatch').trigger('keydown', { key: 'Escape' })
+      expect(wrapper.find('#statusbar-store [role="tooltip"]').exists()).toBe(false)
+    })
+
+    it('says nothing while Flyover waits for a project choice', () => {
+      const { wrapper } = mountBar({
+        store: { ...BESIDE, mismatch: 'address', mapEndpoint: 'http://localhost:7201/repositories/userRepo' },
+        configuredStore: BESIDE,
+        storeStatus: { state: 'waiting', reason: '', checking: false },
+      })
+
+      expect(wrapper.find('#statusbar-mismatch').exists()).toBe(false)
+    })
+  })
+
   it('says when it has not heard from the server yet', async () => {
     const { wrapper } = mountBar({
       store: null,
@@ -460,6 +591,21 @@ describe('ProjectStatusBar', () => {
       )
       expect(await tipOf(wrapper.find('#statusbar-resume'))).toBe(
         'The project this browser remembers. Continue in RDF to go on with it, or to choose another.'
+      )
+    })
+
+    it('says there too when the store still loaded is not the configured one', () => {
+      const { wrapper } = mountHome({
+        ...LEFT_A_PROJECT,
+        store: {
+          ...AYA_STORE,
+          mapEndpoint: 'http://localhost:7200/repositories/aya',
+          mismatch: 'repository',
+        },
+      })
+
+      expect(reads(wrapper.find('#statusbar-store'))).toBe(
+        'Home · RDF store · aya Not the configured repository · Connection to the store: Connected'
       )
     })
 

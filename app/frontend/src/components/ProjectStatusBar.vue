@@ -7,7 +7,7 @@ import StoreDatasetsMenu from '@/components/StoreDatasetsMenu.vue'
 import SuggestionCoachmark from '@/components/SuggestionCoachmark.vue'
 import { useCyclingDots } from '@/composables/useCyclingDots'
 import { useWorkflowEntry } from '@/composables/useWorkflowEntry'
-import { projectName, projectVersion } from '@/lib/project'
+import { projectName, projectVersion, storeMismatch } from '@/lib/project'
 import { workflowById } from '@/lib/workflows'
 import { useProjectStore } from '@/stores/project'
 import { useStoreDatasetsStore } from '@/stores/storeDatasets'
@@ -22,6 +22,11 @@ import { useWorkflowsStore } from '@/stores/workflows'
 // which store the work is on, and the strip says it is waiting. Inside a
 // workflow it offers to exit it, back to the home page.
 //
+// A project's map may name another place than the store the installation
+// is set up with: another server, another repository, or an address on this
+// machine that is not that store's. A small notice beside the store says
+// so, with both addresses on hover.
+//
 // On the home page the tab is in no workflow, but what a user left is still
 // loaded, and the strip says so: the store the server works on and where it
 // stands, the project this browser remembers, and the way back into the
@@ -34,6 +39,7 @@ const router = useRouter()
 const {
   ready,
   store,
+  configuredStore,
   storeStatus,
   project,
   name,
@@ -154,6 +160,9 @@ const storeTip = computed(() => {
   return lines.join('\n')
 })
 
+// The map's place against the installation's store, when they differ.
+const mismatch = computed(() => storeMismatch(store.value, configuredStore.value))
+
 const projectTip = computed(() => {
   const open = project.value
   if (!open) return `Flyover works without a project: the standard ${workflowName.value} flow.`
@@ -266,7 +275,33 @@ const projectTip = computed(() => {
             {{ storeLabel }} · <strong>{{ store.repository }}</strong>
           </span>
         </HoverTip>
-        <span aria-hidden="true">·</span>
+        <HoverTip
+          v-if="mismatch"
+          v-slot="{ describedby }"
+          :text="mismatch.tip"
+          placement="below"
+          align="start"
+          wrap
+        >
+          <!-- Focusable, so the keyboard reaches its explanation too. -->
+          <span
+            id="statusbar-mismatch"
+            class="statusbar-mismatch"
+            role="note"
+            tabindex="0"
+            :aria-describedby="describedby"
+          >
+            <i
+              class="fas fa-exclamation-triangle"
+              aria-hidden="true"
+            />
+            {{ mismatch.label }}
+          </span>
+        </HoverTip>
+        <span
+          aria-hidden="true"
+          :class="{ 'statusbar-wrapping-dot': mismatch }"
+        >·</span>
         <HoverTip
           v-slot="{ describedby }"
           text="Check the connection again"
@@ -460,6 +495,36 @@ const projectTip = computed(() => {
   outline: 2px solid rgba(255, 255, 255, 0.85);
   outline-offset: 2px;
   border-radius: 2px;
+}
+
+/* The notice that the map's place and the installation's store differ:
+   small, in the warning colour of the app's alerts. */
+.statusbar-mismatch {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+  padding: 0 0.5rem;
+  border-radius: 999px;
+  background: #ffc107;
+  color: #212529;
+  font-size: 0.72rem;
+  font-weight: 600;
+  line-height: 1.5;
+  white-space: nowrap;
+  cursor: help;
+}
+
+.statusbar-mismatch:focus-visible {
+  outline: 2px solid rgba(255, 255, 255, 0.85);
+  outline-offset: 2px;
+}
+
+/* On a phone the notice takes the rest of the store's line, and the
+   connection the next: no dot is left hanging between them. */
+@media (max-width: 575.98px) {
+  .statusbar-wrapping-dot {
+    display: none;
+  }
 }
 
 /* A thin dark edge sets the dot off the purple without the whitish halo a
