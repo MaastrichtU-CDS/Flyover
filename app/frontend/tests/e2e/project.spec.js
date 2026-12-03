@@ -499,6 +499,47 @@ test.describe('Projects', () => {
     await expect(statusBar(page).locator('#statusbar-connection')).toHaveText(/Connected$/)
   })
 
+  test("the strip's light and wording say when the store is not connected, and when it is again", async ({
+    page,
+  }) => {
+    const connection = statusBar(page).locator('#statusbar-connection')
+    const dot = connection.locator('.statusbar-dot')
+    await page.goto('/rdf')
+    await picker(page).getByRole('button', { name: 'Continue without a project' }).click()
+    await expect(connection).toHaveText(/Connected$/)
+    await expect(dot).toHaveClass(/is-reachable/)
+
+    // A store that stops answering (its answers are stood in for here):
+    // the next check, here one asked for by a click, changes the strip.
+    const answer = await (await page.request.get('/api/v1/project/store-status')).json()
+    const reason = 'Currently, the store cannot be reached by Flyover.'
+    await page.route('**/api/v1/project/store-status', (route) =>
+      route.fulfill({ json: { ...answer, state: 'unreachable', reachable: false, reason } })
+    )
+    await connection.click()
+    await expect(connection).toHaveText(/Not connected$/)
+    await expect(dot).toHaveClass(/is-unreachable/)
+    // Nothing else announces it: the store's hover says why.
+    await expect(page.locator('.alert-danger')).toHaveCount(0)
+    await statusBar(page).locator('#statusbar-store .hover-tip').first().hover()
+    await expect(statusBar(page).locator('#statusbar-store [role="tooltip"]')).toHaveText(
+      `${STORE}\n${reason}`
+    )
+    await page.mouse.move(0, 0)
+
+    // A step page that needs the store says the reason above itself.
+    await page.locator('#describe-step').click()
+    await expect(page.locator('.store-trouble')).toHaveText(reason)
+    await expect(connection).toHaveText(/Not connected$/)
+
+    // The store answers again: the check the next step makes says so.
+    await page.unroute('**/api/v1/project/store-status')
+    await page.locator('#ingest-step').click()
+    await expect(connection).toHaveText(/Connected$/)
+    await expect(dot).toHaveClass(/is-reachable/)
+    await expect(page.locator('.store-trouble')).toHaveCount(0)
+  })
+
   test('the strip says beside the store when the map names another place than the installation has', async ({
     page,
   }) => {
