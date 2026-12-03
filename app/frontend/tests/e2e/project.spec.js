@@ -25,6 +25,8 @@ const top = (locator) =>
 // The id of the element on top at a point of the window.
 const elementAt = (page, x, y) =>
   page.evaluate(([left, down]) => document.elementFromPoint(left, down)?.id, [x, y])
+// The stack's store, at the address its users know it by.
+const STORE = 'http://localhost:7200/repositories/userRepo'
 
 async function centreA() {
   return JSON.parse(await fs.readFile(DEFAULT_MAPPING_JSONLD, 'utf8'))
@@ -44,6 +46,11 @@ async function onAnotherServer(host) {
   const map = await centreA()
   map.endpoint = `http://${host}:7200/repositories/aya/statements`
   return map
+}
+
+// A map of `base`'s project whose endpoint names another place.
+function at(base, endpoint) {
+  return { ...base, endpoint }
 }
 
 // The server the test stack lets a map name (docker-compose.test.yml sets
@@ -335,12 +342,12 @@ test.describe('Projects', () => {
     await expect(page.locator('.alert-success')).toContainText('Flyover now works on the project')
     // The example map says it targets RDF, so Flyover assumes nothing.
     await expect(page.locator('.alert-success')).not.toContainText('names no target standard')
+    // The map names the stack's own store, so nothing differs.
+    await expect(statusBar(page).locator('#statusbar-mismatch')).toHaveCount(0)
     // The map names localhost, which Flyover reads as its configured store:
     // the hover shows it at the address users know, in the tiles' tooltip.
     await statusBar(page).locator('#statusbar-store .hover-tip').first().hover()
-    await expect(statusBar(page).locator('[role="tooltip"]')).toHaveText(
-      'http://localhost:7200/repositories/userRepo'
-    )
+    await expect(statusBar(page).locator('[role="tooltip"]')).toHaveText(STORE)
 
     await page.reload()
     await expect(picker(page)).toHaveCount(0)
@@ -490,6 +497,66 @@ test.describe('Projects', () => {
     await expect(page.locator('h1').first()).toContainText('Data Description')
     await expect(page.locator('.store-wait')).toHaveCount(0)
     await expect(statusBar(page).locator('#statusbar-connection')).toHaveText(/Connected$/)
+  })
+
+  test('the strip says beside the store when the map names another place than the installation has', async ({
+    page,
+  }) => {
+    const mismatch = statusBar(page).locator('#statusbar-mismatch')
+    const connection = statusBar(page).locator('#statusbar-connection')
+    const tip = statusBar(page).locator('#statusbar-store [role="tooltip"]')
+
+    // Another port on this machine: Flyover reads it as its configured
+    // store, which is not at the address the map wrote.
+    await page.goto('/rdf')
+    await openFromPicker(
+      page,
+      at(await centreA(), 'http://localhost:7299/repositories/userRepo/statements'),
+      'mapping_centre_a.jsonld'
+    )
+    await expect(statusBar(page)).toContainText(CENTRE_A)
+    await expect(mismatch).toHaveText("Not the map's address")
+    await expect(statusBar(page).locator('#statusbar-store')).toHaveText(
+      /userRepo\s*Not the map's address\s*·\s*Connection to the store: Connected$/
+    )
+    await mismatch.hover()
+    await expect(tip).toContainText('The map: http://localhost:7299/repositories/userRepo')
+    await expect(tip).toContainText(`Flyover works on: ${STORE}`)
+    // The keyboard reaches the explanation too.
+    await page.mouse.move(0, 0)
+    await expect(tip).toHaveCount(0)
+    await mismatch.focus()
+    await expect(tip).toContainText('The map: http://localhost:7299/repositories/userRepo')
+    await page.keyboard.press('Escape')
+    await expect(tip).toHaveCount(0)
+
+    // Another repository, which the stack's store does not have: the strip
+    // says it is not the configured one, and that Flyover is not connected.
+    await statusBar(page).getByRole('button', { name: 'Switch project' }).click()
+    await openFromPicker(
+      page,
+      at(await otherProject(), 'http://localhost:7200/repositories/e2e-absent/statements'),
+      'other.jsonld'
+    )
+    await picker(page).getByRole('button', { name: 'Open the project' }).click()
+    await expect(statusBar(page)).toContainText(OTHER)
+    await expect(mismatch).toHaveText('Not the configured repository')
+    await expect(connection).toHaveText(/Not connected$/)
+    await expect(connection.locator('.statusbar-dot')).toHaveClass(/is-unreachable/)
+    await mismatch.hover()
+    await expect(tip).toContainText('The map: http://localhost:7200/repositories/e2e-absent')
+    await expect(tip).toContainText(`Configured: ${STORE}`)
+    // The store's own hover says why.
+    await statusBar(page).locator('#statusbar-store .hover-tip').first().hover()
+    await expect(tip).toContainText("The store has no repository named 'e2e-absent'.")
+
+    // Without the project there is no map to differ from.
+    await statusBar(page).getByRole('button', { name: 'Switch project' }).click()
+    await picker(page).getByRole('button', { name: 'Continue without a project' }).click()
+    await picker(page).getByRole('button', { name: 'Leave the project' }).click()
+    await expect(statusBar(page)).toContainText('No project')
+    await expect(mismatch).toHaveCount(0)
+    await expect(connection).toHaveText(/Connected$/)
   })
 
   test('a JSON-LD for another workflow opens nothing, and offers to switch', async ({ page }) => {
