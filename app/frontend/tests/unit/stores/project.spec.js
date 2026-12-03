@@ -1,4 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
+import { flushPromises } from '@vue/test-utils'
 import { setActivePinia, createPinia } from 'pinia'
 
 // The project store keeps the browser and the server on the same project:
@@ -28,7 +29,7 @@ vi.mock('@/composables/useNavigation', () => ({
 import api from '@/services/api'
 import { refreshDataExists } from '@/composables/useNavigation'
 import { ASSUMED_RDF_NOTE, fingerprint } from '@/lib/project'
-import { STORE_START_CHECK_MS, useProjectStore } from '@/stores/project'
+import { useProjectStore } from '@/stores/project'
 import { useStatusStore } from '@/stores/status'
 import { useSuggestionsStore } from '@/stores/suggestions'
 
@@ -462,26 +463,25 @@ describe('the project store', () => {
   })
 
   describe('continuing with the project this browser remembers', () => {
-    function serveStoreStart() {
-      api.post.mockImplementation(async (url) => {
-        if (url !== '/api/v1/project/store-start') throw new Error(url)
-        return { data: { state: 'starting', reachable: false, reason: '', store: PROJECT_STORE } }
-      })
+    function storeChecks() {
+      return api.get.mock.calls.filter(([url]) => url === '/api/v1/project/store-status').length
     }
 
-    it('only makes sure the store runs on a server that still has it', async () => {
+    it('sends nothing again to a server that still has it, and asks where its store stands', async () => {
       holdProject('t1')
       serve({ project: details('t1') })
-      serveStoreStart()
       const reset = vi.spyOn(useSuggestionsStore(), 'resetMarks')
       const project = useProjectStore()
       await project.init()
+      await vi.waitFor(() => expect(project.storeStatus.checking).toBe(false))
+      const before = storeChecks()
 
       const result = await project.continueWithProject()
 
-      expect(api.post).toHaveBeenCalledWith('/api/v1/project/store-start')
       expect(api.put).not.toHaveBeenCalled()
-      expect(project.storeStatus.state).toBe('starting')
+      expect(api.post).not.toHaveBeenCalled()
+      expect(storeChecks()).toBe(before + 1)
+      expect(project.storeStatus.checking).toBe(false)
       expect(project.workflow).toBe('rdf')
       expect(reset).not.toHaveBeenCalled()
       expect(result).toEqual({ storeChanged: false })
@@ -985,29 +985,31 @@ describe('the project store', () => {
       expect(rows.get('semantic_map').data).toEqual(MAP)
     })
 
-    it('waits, once opened, until the store it moved to has started', async () => {
+    it('waits, once opened, until Flyover knows where the store it moved to stands', async () => {
       checks()
       const project = await openStore({ withProject: false })
       const getStatus = api.get.getMockImplementation()
-      // The server says the store starts until it answers.
-      let state = 'starting'
+      // The store's answer is on its way until the test lets it arrive.
+      let answerNow = null
       api.get.mockImplementation(async (url) => {
         if (url !== '/api/v1/project/store-status') return getStatus(url)
-        return { data: { state, reachable: state === 'reachable', reason: '', store: PROJECT_STORE } }
+        await new Promise((resolve) => (answerNow = resolve))
+        return { data: { state: 'reachable', reachable: true, reason: '', store: PROJECT_STORE } }
       })
-      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
       let done = null
 
       project.planUpload(MAP, 'aya.jsonld').then((plan) => (done = plan))
       await vi.waitFor(() => expect(project.uploadQuestion).not.toBe(null))
       project.answerUpload('open')
-      await vi.advanceTimersByTimeAsync(STORE_START_CHECK_MS * 3)
+      await vi.waitFor(() => expect(answerNow).not.toBe(null))
+      await flushPromises()
       expect(done).toBe(null)
-      expect(project.storeStatus.state).toBe('starting')
 
-      state = 'reachable'
-      await vi.advanceTimersByTimeAsync(STORE_START_CHECK_MS)
-      expect(done).toEqual({ go: true, opened: true, storeChanged: true })
+      answerNow()
+      await vi.waitFor(() =>
+        expect(done).toEqual({ go: true, opened: true, storeChanged: true })
+      )
+      expect(project.storeStatus.state).toBe('reachable')
     })
 
     it('without a project, leaves a map no project can take to the step, as before', async () => {
@@ -1230,45 +1232,36 @@ describe('the project store', () => {
       })
     }
 
-    function storeChecks() {
-      return api.get.mock.calls.filter(([url]) => url === '/api/v1/project/store-status').length
-    }
-
     it('reads the states the server reports, waiting until someone chooses', async () => {
-      serveStates(['waiting', 'starting', 'reachable', 'none'])
+      serveStates(['waiting', 'unreachable', 'reachable', 'none'])
       const project = useProjectStore()
       await project.init()
       expect(project.storeStatus.state).toBe('waiting')
       expect(project.route).toBe(null)
 
-      for (const expected of ['starting', 'reachable', 'none']) {
+      for (const expected of ['unreachable', 'reachable', 'none']) {
         await project.refreshStoreStatus()
         expect(project.storeStatus.state).toBe(expected)
       }
     })
 
-    it('checks again soon while the store starts, then no more often than usual', async () => {
-      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date'] })
-      serveStates(['waiting', 'starting', 'starting', 'reachable'])
+    it('takes a state it does not know for what the answer says of reaching the store', async () => {
+      // A server of another version may name states this one has no word for.
+      serveStates(['waiting', 'starting', 'ready'])
       const project = useProjectStore()
       await project.init()
-      await project.continueWithoutProject()
-      expect(project.storeStatus.state).toBe('starting')
-      const before = storeChecks()
 
-      await vi.advanceTimersByTimeAsync(STORE_START_CHECK_MS)
-      expect(storeChecks()).toBe(before + 1)
-      expect(project.storeStatus.state).toBe('starting')
-      await vi.advanceTimersByTimeAsync(STORE_START_CHECK_MS)
+      await project.refreshStoreStatus()
+      expect(project.storeStatus.state).toBe('unreachable')
+
+      api.get.mockResolvedValue({ data: { state: 'ready', reachable: true, store: CONFIGURED } })
+      await project.refreshStoreStatus()
       expect(project.storeStatus.state).toBe('reachable')
-
-      await vi.advanceTimersByTimeAsync(STORE_START_CHECK_MS * 5)
-      expect(storeChecks()).toBe(before + 2)
     })
 
-    it("tells a server that forgot this tab's choice again, so its store starts", async () => {
+    it("tells a server that forgot this tab's choice again", async () => {
       inRdf()
-      serveStates(['starting'], { route: null })
+      serveStates(['reachable'], { route: null })
       const project = useProjectStore()
 
       await project.init()
@@ -1308,116 +1301,26 @@ describe('the project store', () => {
       expect(api.delete).not.toHaveBeenCalled()
     })
 
-    it('starts a store someone stopped when the user asks, and follows it', async () => {
-      serveStates(['stopped'], { route: 'standard' })
-      api.post.mockImplementation(async (url) => {
-        if (url !== '/api/v1/project/store-start') throw new Error(url)
-        return { data: { state: 'starting', reachable: false, reason: '', store: CONFIGURED } }
-      })
-      const project = useProjectStore()
-      await project.init()
-      await vi.waitFor(() => expect(project.storeStatus.state).toBe('stopped'))
-
-      await project.startStore()
-
-      expect(api.post).toHaveBeenCalledWith('/api/v1/project/store-start')
-      expect(project.storeStatus).toEqual({ state: 'starting', reason: '', checking: false })
-    })
-
-    it('knows whether Flyover runs the store, from every answer about it', async () => {
-      serveStates(['reachable'], { route: 'standard' })
-      const project = useProjectStore()
-      await project.init()
-      await vi.waitFor(() => expect(project.storeStatus.state).toBe('reachable'))
-      expect(project.storeManaged).toBe(false)
-
-      api.get.mockImplementation(async (url) => {
-        if (url === '/api/v1/project') {
-          return { data: { project: null, route: 'standard', store: CONFIGURED, configuredStore: CONFIGURED } }
-        }
-        return { data: { state: 'reachable', reachable: true, reason: '', managed: true, store: CONFIGURED } }
-      })
-      await project.refreshStoreStatus()
-
-      expect(project.storeManaged).toBe(true)
-    })
-
-    it('stops the store when the user asks, as they leave, and follows it', async () => {
-      serveStates(['reachable'], { route: 'standard' })
-      api.post.mockImplementation(async (url) => {
-        if (url !== '/api/v1/project/store-stop') throw new Error(url)
-        return {
-          data: {
-            state: 'stopped',
-            reachable: false,
-            reason: 'The RDF store is not running.',
-            managed: true,
-            store: CONFIGURED,
-          },
-        }
-      })
-      const project = useProjectStore()
-      await project.init()
-      await vi.waitFor(() => expect(project.storeStatus.state).toBe('reachable'))
-
-      await project.stopStore()
-
-      expect(api.post).toHaveBeenCalledWith('/api/v1/project/store-stop')
-      expect(project.storeStatus).toEqual({
-        state: 'stopped',
-        reason: 'The RDF store is not running.',
-        checking: false,
-      })
-    })
-
-    it('hands a refused stop to the one asking, and keeps what it knew', async () => {
-      serveStates(['reachable'], { route: 'standard' })
-      api.post.mockRejectedValue({ response: { status: 502, data: { error: 'Docker is busy' } } })
-      const project = useProjectStore()
-      await project.init()
-      await vi.waitFor(() => expect(project.storeStatus.state).toBe('reachable'))
-
-      await expect(project.stopStore()).rejects.toBeTruthy()
-
-      expect(project.storeStatus).toEqual({ state: 'reachable', reason: '', checking: false })
-    })
-
-    it('says so when the store cannot be started, and keeps what it knew', async () => {
-      serveStates(['stopped'], { route: 'standard' })
-      api.post.mockRejectedValue({ response: { status: 409, data: { error: 'Choose first.' } } })
-      const project = useProjectStore()
-      await project.init()
-      await vi.waitFor(() => expect(project.storeStatus.state).toBe('stopped'))
-
-      await project.startStore()
-
-      expect(project.storeStatus.state).toBe('stopped')
-      expect(project.storeStatus.checking).toBe(false)
-      expect(useStatusStore().messages.at(-1).text).toBe(
-        'Flyover could not start the store: Choose first.'
-      )
-    })
-
-    it('lets a step wait until a fresh answer says the store has settled', async () => {
+    it('lets a step wait for a fresh answer about the store', async () => {
       serveStates(['reachable'], { route: 'standard' })
       const project = useProjectStore()
       await project.init()
       await vi.waitFor(() => expect(project.storeStatus.checking).toBe(false))
-      let state = 'starting'
-      api.get.mockImplementation(async () => ({
-        data: { state, reachable: state === 'reachable', reason: '', store: CONFIGURED },
-      }))
-      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+      let answerNow = null
+      api.get.mockImplementation(async () => {
+        await new Promise((resolve) => (answerNow = resolve))
+        return { data: { state: 'unreachable', reachable: false, reason: '', store: CONFIGURED } }
+      })
       let settled = null
 
       // The store answered before; what counts is a fresh answer.
       project.whenStoreReady().then((answer) => (settled = answer))
-      await vi.advanceTimersByTimeAsync(STORE_START_CHECK_MS * 3)
+      await vi.waitFor(() => expect(answerNow).not.toBe(null))
+      await flushPromises()
       expect(settled).toBe(null)
 
-      state = 'unreachable'
-      await vi.advanceTimersByTimeAsync(STORE_START_CHECK_MS)
-      expect(settled).toBe('unreachable')
+      answerNow()
+      await vi.waitFor(() => expect(settled).toBe('unreachable'))
     })
   })
 

@@ -17,10 +17,10 @@ import { useWorkflowsStore } from '@/stores/workflows'
 // stands; a click on it opens its datasets), which project is open, and the
 // way to switch. The workflow list names the workflow and its store.
 // Where the store stands is asked again on every step, every minute while
-// the tab is visible (every two seconds while it starts; see the project
-// store), and on a click. Until someone chooses a project, or the
-// workflow's standard flow, Flyover starts no store and the strip says it
-// is waiting. Inside a workflow it offers to exit it, back to the home page.
+// the tab is visible (see the project store), and on a click. Until someone
+// chooses a project, or the workflow's standard flow, Flyover does not know
+// which store the work is on, and the strip says it is waiting. Inside a
+// workflow it offers to exit it, back to the home page.
 //
 // On the home page the tab is in no workflow, but what a user left is still
 // loaded, and the strip says so: the store the server works on and where it
@@ -58,9 +58,8 @@ const waiting = computed(
     (picker.value.open && picker.value.mode === 'enter')
 )
 
-// Leave the workflow for the home page. App.vue asks first whether to keep
-// the store running, and the tab leaves the workflow once it is there; the
-// project stays remembered.
+// Leave the workflow for the home page. The tab leaves the workflow once it
+// is there (see App.vue); the project stays remembered.
 function exitWorkflow() {
   router.push('/')
 }
@@ -128,21 +127,15 @@ watch(
 )
 
 // Said in words too, so the state never rests on the dot's colour alone.
-// Starting and connecting get the cycling dots: something is under way.
+// Connecting gets the cycling dots: something is under way.
 const connectionLabel = computed(
   () =>
     ({
       reachable: 'Connected',
       unreachable: 'Not connected',
-      starting: 'Starting',
-      stopped: 'Stopped',
     })[storeStatus.value.state] || 'Connecting'
 )
-// Someone stopped Flyover's store: it stays so until the user starts it.
-const stopped = computed(() => storeStatus.value.state === 'stopped')
-const connectionUnderWay = computed(() =>
-  ['starting', 'unknown'].includes(storeStatus.value.state)
-)
+const connectionUnderWay = computed(() => storeStatus.value.state === 'unknown')
 const dots = useCyclingDots(connectionUnderWay)
 
 // The store's hover: where it is, whose map named it, and why it cannot be
@@ -155,10 +148,7 @@ const storeTip = computed(() => {
   if (store.value.external) {
     lines.push("On another server than Flyover's configured store: the data is sent there.")
   }
-  if (storeStatus.value.state === 'starting') {
-    lines.push('Flyover is starting the store; this can take a minute.')
-  }
-  if (['unreachable', 'stopped'].includes(storeStatus.value.state) && storeStatus.value.reason) {
+  if (storeStatus.value.state === 'unreachable' && storeStatus.value.reason) {
     lines.push(storeStatus.value.reason)
   }
   return lines.join('\n')
@@ -205,7 +195,7 @@ const projectTip = computed(() => {
         class="statusbar-item statusbar-waiting"
       >
         <HoverTip
-          text="Flyover starts a store once you choose a project, or continue without one."
+          text="Flyover knows which store to work on once you choose a project, or continue without one."
           placement="below"
           align="start"
           wrap
@@ -304,19 +294,6 @@ const projectTip = computed(() => {
             >{{ '.'.repeat(dots) }}</span></span>
           </button>
         </HoverTip>
-        <!-- Entering the workflow starts its store; the home page starts none. -->
-        <template v-if="stopped && inWorkflow">
-          <span aria-hidden="true">·</span>
-          <button
-            id="statusbar-start"
-            type="button"
-            class="statusbar-link"
-            :disabled="storeStatus.checking"
-            @click="projectStore.startStore()"
-          >
-            Start
-          </button>
-        </template>
       </span>
       <!-- On the home page: what this browser remembers, and the way back. -->
       <span
@@ -504,12 +481,7 @@ const projectTip = computed(() => {
   background: #dc3545;
 }
 
-.statusbar-dot.is-starting {
-  background: #ffc107;
-}
-
 .statusbar-dot.is-checking,
-.statusbar-dot.is-starting,
 .statusbar-dot.is-unknown {
   animation: statusbar-pulse 1s ease-in-out infinite alternate;
 }
@@ -537,7 +509,6 @@ const projectTip = computed(() => {
 
 @media (prefers-reduced-motion: reduce) {
   .statusbar-dot.is-checking,
-  .statusbar-dot.is-starting,
   .statusbar-dot.is-unknown {
     animation: none;
   }

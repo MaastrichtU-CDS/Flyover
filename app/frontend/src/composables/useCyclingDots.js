@@ -1,8 +1,8 @@
 import { onBeforeUnmount, ref, watch } from 'vue'
 
 // One to three dots, counting up every 400 ms while `active` is true: how
-// the app shows that something is under way (a delete, a store starting).
-// Back to one dot when it stops. `active` is a ref or a getter.
+// the app shows that something is under way (a delete, a connection being
+// made). Back to one dot when it stops. `active` is a ref or a getter.
 export function useCyclingDots(active, intervalMs = 400) {
   const dots = ref(1)
   let timer = null

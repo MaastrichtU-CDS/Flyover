@@ -119,9 +119,6 @@ function serve({ open = null, projectStore = AYA_STORE } = {}) {
     if (url === '/api/v1/project/fetch-map') {
       return { data: { mapping: AYA, fileName: 'aya.jsonld', sourceUrl: body.url } }
     }
-    if (url === '/api/v1/project/store-start') {
-      return { data: { state: 'starting', reachable: false, reason: '', store: answer().store } }
-    }
     throw new Error(url)
   })
   api.put.mockImplementation(async (_url, body) => {
@@ -382,8 +379,8 @@ describe('ProjectPicker', () => {
         await wrapper.find('#project-picker-continue').trigger('click')
         await flushPromises()
 
-        // The server keeps its work on the project; its store has to run.
-        expect(api.post).toHaveBeenCalledWith('/api/v1/project/store-start')
+        // The server keeps its work on the project: nothing is sent again.
+        expect(api.post).not.toHaveBeenCalled()
         expect(api.put).not.toHaveBeenCalled()
         expect(project.picker.open).toBe(false)
         expect(project.workflow).toBe('rdf')
@@ -959,7 +956,7 @@ describe('ProjectPicker', () => {
       await wrapper.find('#project-picker-continue').trigger('click')
       await flushPromises()
 
-      expect(api.post).toHaveBeenCalledWith('/api/v1/project/store-start')
+      expect(api.put).not.toHaveBeenCalled()
       expect(router.push).toHaveBeenCalledWith('/rdf')
     })
 

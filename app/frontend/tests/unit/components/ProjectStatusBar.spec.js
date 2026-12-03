@@ -209,7 +209,7 @@ describe('ProjectStatusBar', () => {
     expect(storePart.find('.statusbar-dot').exists()).toBe(false)
     expect(storePart.find('#statusbar-store-button').exists()).toBe(false)
     expect(await tipOf(storePart)).toBe(
-      'Flyover starts a store once you choose a project, or continue without one.'
+      'Flyover knows which store to work on once you choose a project, or continue without one.'
     )
   })
 
@@ -227,52 +227,29 @@ describe('ProjectStatusBar', () => {
     )
   })
 
-  it('says the store is starting, with the dots counting up', async () => {
+  it('says it is connecting until the first answer, with the dots counting up', async () => {
     vi.useFakeTimers()
     try {
       const { wrapper } = mountBar({
-        storeStatus: { state: 'starting', reason: '', checking: false },
+        storeStatus: { state: 'unknown', reason: '', checking: false },
       })
       const storePart = wrapper.find('#statusbar-store')
 
-      expect(reads(storePart)).toBe('RDF store · userRepo · Connection to the store: Starting.')
-      expect(storePart.find('.statusbar-dot').classes()).toContain('is-starting')
+      expect(reads(storePart)).toBe('RDF store · userRepo · Connection to the store: Connecting.')
+      expect(storePart.find('.statusbar-dot').classes()).toContain('is-unknown')
       await vi.advanceTimersByTimeAsync(400)
-      expect(reads(storePart)).toMatch(/Starting\.\.$/)
+      expect(reads(storePart)).toMatch(/Connecting\.\.$/)
       await vi.advanceTimersByTimeAsync(800)
-      expect(reads(storePart)).toMatch(/Starting\.$/)
+      expect(reads(storePart)).toMatch(/Connecting\.$/)
       // Screen readers hear the word, not the dots.
       expect(storePart.find('.statusbar-dots').attributes('aria-hidden')).toBe('true')
-      vi.useRealTimers()
-      expect(await tipOf(storePart)).toBe(
-        'http://rdf-store:7200/repositories/userRepo\nFlyover is starting the store; this can take a minute.'
-      )
     } finally {
       vi.useRealTimers()
     }
   })
 
-  it('says the store was stopped, with its reason and a button to start it', async () => {
-    const { wrapper, project } = mountBar({
-      storeStatus: {
-        state: 'stopped',
-        reason: 'The RDF store is not running: it was stopped.',
-        checking: false,
-      },
-    })
-    const start = vi.spyOn(project, 'startStore').mockResolvedValue()
-    const storePart = wrapper.find('#statusbar-store')
-
-    expect(reads(storePart)).toBe('RDF store · userRepo · Connection to the store: Stopped · Start')
-    expect(await tipOf(storePart)).toBe(
-      'http://rdf-store:7200/repositories/userRepo\nThe RDF store is not running: it was stopped.'
-    )
-    await wrapper.get('#statusbar-start').trigger('click')
-    expect(start).toHaveBeenCalledOnce()
-  })
-
-  it('offers no Start for a store that runs or that Flyover cannot start', () => {
-    for (const state of ['reachable', 'unreachable', 'starting']) {
+  it('offers nothing to start a store with: Flyover starts none', () => {
+    for (const state of ['reachable', 'unreachable', 'unknown']) {
       setActivePinia(createPinia())
       const { wrapper } = mountBar({ storeStatus: { state, reason: '', checking: false } })
       expect(wrapper.find('#statusbar-start').exists()).toBe(false)
@@ -489,13 +466,12 @@ describe('ProjectStatusBar', () => {
     it("leaves the workflow's own controls to the workflow", () => {
       const { wrapper } = mountHome({
         ...LEFT_A_PROJECT,
-        storeStatus: { state: 'stopped', reason: 'Someone stopped the store.', checking: false },
+        storeStatus: { state: 'unreachable', reason: 'The store does not answer.', checking: false },
       })
 
-      // The store is named, with where it stands; its datasets and its
-      // start are the workflow's.
-      expect(wrapper.find('#statusbar-connection').text()).toMatch(/Stopped$/)
-      expect(wrapper.find('#statusbar-start').exists()).toBe(false)
+      // The store is named, with where it stands; its datasets are the
+      // workflow's.
+      expect(wrapper.find('#statusbar-connection').text()).toMatch(/Not connected$/)
       expect(wrapper.find('#statusbar-store-button').exists()).toBe(false)
       expect(wrapper.find('#statusbar-switch').exists()).toBe(false)
       expect(wrapper.find('#statusbar-exit').exists()).toBe(false)

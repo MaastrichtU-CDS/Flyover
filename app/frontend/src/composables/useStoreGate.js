@@ -7,17 +7,15 @@ import { useProjectStore } from '@/stores/project'
 // (meta.workflow) waits until the tab has entered the workflow, by choosing
 // a project or to go without one (App.vue asks). A page that needs the
 // store (meta.needsStore) then also waits until Flyover knows the store,
-// while nobody has chosen what to work on (the server says so), while the
-// store starts, and until the first answer about it. A page, once open,
-// stays open whatever happens next: it may hold the user's work. The next
-// page waits again while it has to.
+// while nobody has chosen what to work on (the server says so), and until
+// the first answer about it. A page, once open, stays open whatever happens
+// next: it may hold the user's work. The next page waits again while it has
+// to.
 //
-// A store someone stopped holds the page too, with a button to start it. A
-// store that cannot be reached for another reason lets the page open, and
-// `trouble` says why, above it.
+// A store that cannot be reached lets the page open, and `trouble` says
+// why, above it.
 //
-// `waitingFor` is 'waiting', 'starting', 'connecting' or 'stopped', or ''
-// when the page may open.
+// `waitingFor` is 'waiting' or 'connecting', or '' when the page may open.
 export function useStoreGate() {
   const route = useRoute()
   const { ready, picker, storeStatus, workflow } = storeToRefs(useProjectStore())
@@ -36,9 +34,7 @@ export function useStoreGate() {
     return (
       {
         waiting: 'waiting',
-        starting: 'starting',
         unknown: 'connecting',
-        stopped: 'stopped',
       }[storeStatus.value.state] || ''
     )
   })
