@@ -2,14 +2,17 @@
 import { computed, ref, shallowRef, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { storeToRefs } from 'pinia'
+import ExternalStoreWarning from '@/components/ExternalStoreWarning.vue'
 import { useModalFocus } from '@/composables/useModalFocus'
 import { reloadPage } from '@/lib/browser'
 import { useWorkflowEntry } from '@/composables/useWorkflowEntry'
 import {
   ASSUMED_RDF_NOTE,
   DEFAULT_TARGET_STANDARD,
+  isExternalStore,
   projectName,
   projectVersion,
+  storeHost,
   targetStandard,
 } from '@/lib/project'
 import { workflowById } from '@/lib/workflows'
@@ -48,7 +51,9 @@ const busy = ref(false)
 const dragging = ref(false)
 const error = ref('')
 const validationErrors = ref([])
-// The map waiting to be opened: { map, fileName, sourceUrl, check, kind }.
+// The map waiting to be opened: { map, fileName, sourceUrl, check, kind,
+// replaces, external }. `replaces` says opening it replaces a map worth
+// keeping; `external`, that it moves the work to a store on another server.
 // Kept shallow: the map goes to IndexedDB and the server as it was read.
 const pending = shallowRef(null)
 // The maps an address offers to choose from (a Zenodo record that holds
@@ -71,6 +76,7 @@ const pendingName = computed(() =>
 const pendingVersion = computed(() =>
   pending.value ? projectVersion(pending.value.check.project) : ''
 )
+const pendingHost = computed(() => (pending.value ? storeHost(pending.value.check.store) : ''))
 
 // The workflow the pop-up is for (see openPicker): its maps target its
 // standard; a map for another is that workflow's.
@@ -172,10 +178,20 @@ function withoutProjectMessage() {
   return `Flyover now works without a project: the standard ${workflowLabel.value} flow${where}.`
 }
 
-async function needsConfirmation(kind) {
+// Whether opening a map of this kind replaces a map worth keeping: the
+// working copy of another project, one with describe answers added, or a map
+// a step uploaded.
+async function replacesAMap(kind) {
   if (kind === 'same-project') return projectStore.isEdited()
   if (kind === 'no-project') return projectStore.hasHeldMap()
   return true
+}
+
+// Whether opening the checked map moves the work, and so the data, to a
+// store on another server. The open project's own map on its own store
+// moves nothing.
+function movesToAnotherServer(kind, check) {
+  return kind !== 'same-project' && isExternalStore(check?.store)
 }
 
 async function consider(map, origin) {
@@ -194,8 +210,12 @@ async function consider(map, origin) {
       return
     }
     const kind = projectStore.classify(check)
-    pending.value = { map, ...origin, check, kind }
-    if (await needsConfirmation(kind)) {
+    const replaces = await replacesAMap(kind)
+    const external = movesToAnotherServer(kind, check)
+    pending.value = { map, ...origin, check, kind, replaces, external }
+    // Asked first: a map that replaces one worth keeping, and a map that
+    // sends the data to another server, whatever is open.
+    if (replaces || external) {
       step.value = 'confirm-open'
       return
     }
@@ -636,7 +656,15 @@ function back() {
             <strong>{{ pending.check.store.repository }}</strong> at
             <code>{{ pending.check.store.url }}</code>.
           </p>
-          <div class="alert alert-warning">
+          <ExternalStoreWarning
+            v-if="pending.external"
+            :store="pending.check.store"
+            :store-label="storeLabel"
+          />
+          <div
+            v-if="pending.replaces"
+            class="alert alert-warning"
+          >
             <template v-if="pending.kind === 'same-project'">
               This map belongs to the open project. It replaces the project's working copy,
               with the describe answers added since it was loaded.
@@ -657,6 +685,7 @@ function back() {
           </div>
           <div class="project-picker-actions">
             <button
+              v-if="pending.replaces"
               type="button"
               class="btn btn-outline-secondary"
               :disabled="busy"
@@ -665,12 +694,14 @@ function back() {
               <i class="fas fa-download" /> Download the current map
             </button>
             <button
+              id="project-picker-confirm-open"
               type="button"
-              class="btn btn-primary"
+              class="btn btn-primary project-picker-confirm"
               :disabled="busy"
               @click="openPending"
             >
-              <i class="fas fa-folder-open" /> Open the project
+              <i class="fas fa-folder-open" />
+              {{ pending.external ? `Open the project on ${pendingHost}` : 'Open the project' }}
             </button>
             <button
               type="button"
@@ -1037,6 +1068,14 @@ function back() {
   flex-wrap: wrap;
   gap: 0.5rem;
   align-items: center;
+}
+
+/* A long server name wraps inside the button rather than leave the dialog. */
+.project-picker-confirm {
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  text-align: left;
+  white-space: normal;
 }
 
 .project-picker-footer {

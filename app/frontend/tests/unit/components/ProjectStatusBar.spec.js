@@ -108,6 +108,25 @@ describe('ProjectStatusBar', () => {
     )
   })
 
+  it('says on hover that a store on another server gets the data', async () => {
+    const { wrapper } = mountBar({
+      store: {
+        kind: 'rdf-store',
+        repository: 'aya',
+        url: 'https://store.example.org/repositories/aya',
+        source: 'project',
+        note: '',
+        external: true,
+      },
+    })
+
+    expect(await tipOf(wrapper.find('#statusbar-store'))).toBe(
+      'https://store.example.org/repositories/aya\n' +
+        "Named by the open project's map.\n" +
+        "On another server than Flyover's configured store: the data is sent there."
+    )
+  })
+
   it('checks the connection again on a click', async () => {
     const { wrapper, project } = mountBar()
 

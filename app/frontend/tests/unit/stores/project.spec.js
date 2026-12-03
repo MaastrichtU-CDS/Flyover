@@ -45,6 +45,7 @@ const PROJECT_STORE = {
   url: 'https://store.example.org/repositories/aya',
   source: 'project',
   note: '',
+  external: true,
 }
 const MAP = {
   name: 'AYA mapping',

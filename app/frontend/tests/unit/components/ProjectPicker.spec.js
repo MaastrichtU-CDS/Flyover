@@ -43,13 +43,26 @@ const CONFIGURED = {
   url: 'http://rdf-store:7200/repositories/userRepo',
   source: 'configured',
   note: '',
+  external: false,
 }
+// A project's own repository on the configured store's server.
 const AYA_STORE = {
   kind: 'rdf-store',
   repository: 'aya',
-  url: 'https://store.example.org/repositories/aya',
+  url: 'http://rdf-store:7200/repositories/aya',
   source: 'project',
   note: '',
+  external: false,
+}
+// A store on another server, which the installation allows: work on it
+// sends the data there.
+const ELSEWHERE = {
+  kind: 'rdf-store',
+  repository: 'aya',
+  url: 'https://store.example.org:7200/repositories/aya',
+  source: 'project',
+  note: '',
+  external: true,
 }
 // Maps that say they target RDF, as maps for the RDF workflow should.
 const AYA = {
@@ -86,12 +99,13 @@ function detailsOf(map, extra = {}) {
 }
 
 // The server: a project or none, a check that accepts every map as a
-// project on the AYA store, a PUT that opens it, a DELETE that closes it.
-function serve({ open = null } = {}) {
+// project on `projectStore` (the AYA store, unless named), a PUT that opens
+// it, a DELETE that closes it.
+function serve({ open = null, projectStore = AYA_STORE } = {}) {
   let current = open
   const answer = () => ({
     project: current,
-    store: current ? AYA_STORE : CONFIGURED,
+    store: current ? projectStore : CONFIGURED,
     configuredStore: CONFIGURED,
   })
   api.get.mockImplementation(async (url) => {
@@ -100,7 +114,7 @@ function serve({ open = null } = {}) {
   })
   api.post.mockImplementation(async (url, body) => {
     if (url === '/api/v1/project/check') {
-      return { data: { valid: true, project: detailsOf(body.mapping), store: AYA_STORE } }
+      return { data: { valid: true, project: detailsOf(body.mapping), store: projectStore } }
     }
     if (url === '/api/v1/project/fetch-map') {
       return { data: { mapping: AYA, fileName: 'aya.jsonld', sourceUrl: body.url } }
@@ -122,13 +136,13 @@ function serve({ open = null } = {}) {
 
 // The project this browser remembers; the server still has it, unless
 // `serverLost` (a restart).
-function holdOpenProject(map = AYA, { serverLost = false } = {}) {
+function holdOpenProject(map = AYA, { serverLost = false, projectStore = AYA_STORE } = {}) {
   rows.set('semantic_map', { key: 'semantic_map', data: structuredClone(map) })
   rows.set('project', {
     key: 'project',
     data: { ...detailsOf(map), token: 't1', loadedFingerprint: fingerprint(map) },
   })
-  serve({ open: serverLost ? null : { ...detailsOf(map), token: 't1' } })
+  serve({ open: serverLost ? null : { ...detailsOf(map), token: 't1' }, projectStore })
 }
 
 // The pop-up, opened as App.vue opens it: 'enter' as the tab enters the RDF
@@ -668,6 +682,135 @@ describe('ProjectPicker', () => {
 
       expect(document.activeElement).not.toBe(last)
       expect(wrapper.find('[role="dialog"]').element.contains(document.activeElement)).toBe(true)
+    })
+  })
+
+  describe('a map that names a store on another server', () => {
+    // Work on such a store sends the data there: Flyover asks first, also
+    // when nothing in this browser would be replaced.
+    beforeEach(() => {
+      serve({ projectStore: ELSEWHERE })
+    })
+
+    function warning(wrapper) {
+      return wrapper.find('.external-store-warning')
+    }
+
+    it('asks before it opens, naming the server the data goes to', async () => {
+      let project
+      ;({ wrapper, project } = await mountPicker())
+
+      await pick(wrapper, fileOf(AYA))
+
+      expect(wrapper.find('.project-picker-question').text()).toMatch(/Open AYA mapping\s+· v1\.0\.0\s*\?/)
+      expect(warning(wrapper).attributes('role')).toBe('alert')
+      expect(warning(wrapper).text().replace(/\s+/g, ' ')).toBe(
+        'This RDF store is on another server: store.example.org:7200 ' +
+          'With this project open, every step works on that server. The data you ingest, ' +
+          'and what you describe and annotate, are sent to store.example.org:7200, not to ' +
+          "Flyover's configured RDF store. Go on only if you trust that server and where " +
+          'this map came from.'
+      )
+      expect(api.put).not.toHaveBeenCalled()
+      expect(project.project).toBe(null)
+    })
+
+    it('offers nothing to download when no map is replaced', async () => {
+      ;({ wrapper } = await mountPicker())
+
+      await pick(wrapper, fileOf(AYA))
+
+      expect(button(wrapper, 'Download the current map')).toBeUndefined()
+      expect(wrapper.find('.alert-warning').exists()).toBe(false)
+    })
+
+    it('opens the project once the user says so, on the server it named', async () => {
+      let project
+      ;({ wrapper, project } = await mountPicker())
+      await pick(wrapper, fileOf(AYA))
+
+      const open = wrapper.find('#project-picker-confirm-open')
+      expect(open.text()).toBe('Open the project on store.example.org:7200')
+      await open.trigger('click')
+      await flushPromises()
+
+      expect(api.put).toHaveBeenCalledTimes(1)
+      expect(project.name).toBe('AYA mapping')
+      expect(project.store).toEqual(ELSEWHERE)
+    })
+
+    it('opens nothing when the user goes back', async () => {
+      let project
+      ;({ wrapper, project } = await mountPicker())
+      await pick(wrapper, fileOf(AYA))
+
+      await wrapper
+        .findAll('.project-picker-actions button')
+        .find((b) => b.text() === 'Back')
+        .trigger('click')
+
+      expect(warning(wrapper).exists()).toBe(false)
+      expect(wrapper.find('#project-map-url').exists()).toBe(true)
+      expect(api.put).not.toHaveBeenCalled()
+      expect(project.project).toBe(null)
+    })
+
+    it('asks for a map loaded from a web address too', async () => {
+      ;({ wrapper } = await mountPicker())
+      await openStep(wrapper)
+
+      await wrapper.find('#project-map-url').setValue('https://codeberg.org/o/r/raw/aya.jsonld')
+      await wrapper.find('form').trigger('submit')
+      await flushPromises()
+
+      expect(warning(wrapper).exists()).toBe(true)
+      expect(api.put).not.toHaveBeenCalled()
+    })
+
+    it('says so next to what the map replaces, with that map to download', async () => {
+      rows.set('semantic_map', { key: 'semantic_map', data: OTHER, filename: 'other.jsonld' })
+      ;({ wrapper } = await mountPicker())
+
+      await pick(wrapper, fileOf(AYA))
+
+      expect(warning(wrapper).exists()).toBe(true)
+      expect(wrapper.find('.alert-warning').text()).toContain('It replaces the map this browser holds')
+      expect(button(wrapper, 'Download the current map')).toBeTruthy()
+    })
+
+    it('says so when it switches from another project', async () => {
+      holdOpenProject(OTHER)
+      serve({ open: { ...detailsOf(OTHER), token: 't1' }, projectStore: ELSEWHERE })
+      ;({ wrapper } = await mountPicker('switch'))
+
+      await pick(wrapper, fileOf(AYA))
+
+      expect(warning(wrapper).exists()).toBe(true)
+      expect(wrapper.find('.alert-warning').text()).toContain('It replaces the open project')
+    })
+
+    it("does not ask again for the open project's own map on its own store", async () => {
+      holdOpenProject(AYA, { projectStore: ELSEWHERE })
+      let project
+      ;({ wrapper, project } = await mountPicker('switch'))
+
+      await pick(wrapper, fileOf({ ...AYA, name: 'Centre A AYA mapping' }))
+
+      expect(wrapper.find('.project-picker-question').exists()).toBe(false)
+      expect(api.put).toHaveBeenCalled()
+      expect(project.name).toBe('Centre A AYA mapping')
+    })
+  })
+
+  describe('a store on the configured server', () => {
+    it('opens without a question, as nothing leaves for another server', async () => {
+      ;({ wrapper } = await mountPicker())
+
+      await pick(wrapper, fileOf(AYA))
+
+      expect(wrapper.find('.project-picker-question').exists()).toBe(false)
+      expect(wrapper.find('.external-store-warning').exists()).toBe(false)
+      expect(api.put).toHaveBeenCalledTimes(1)
     })
   })
 

@@ -7,8 +7,10 @@ import {
   newToken,
   projectName,
   projectVersion,
+  isExternalStore,
   sameProject,
   sameStore,
+  storeHost,
   targetStandard,
 } from '@/lib/project'
 
@@ -111,6 +113,34 @@ describe('sameStore', () => {
     expect(sameStore(store, { ...store, source: 'project' })).toBe(true)
     expect(sameStore(store, { ...store, repository: 'aya' })).toBe(false)
     expect(sameStore(store, null)).toBe(false)
+  })
+})
+
+describe('isExternalStore', () => {
+  it('takes the server at its word, and nothing else as a yes', () => {
+    expect(isExternalStore({ external: true })).toBe(true)
+    expect(isExternalStore({ external: false })).toBe(false)
+    // An older server, or no store at all, says nothing.
+    expect(isExternalStore({ url: 'https://store.example.org/repositories/aya' })).toBe(false)
+    expect(isExternalStore({ external: 'true' })).toBe(false)
+    expect(isExternalStore(null)).toBe(false)
+  })
+})
+
+describe('storeHost', () => {
+  it.each([
+    ['https://store.example.org/repositories/aya', 'store.example.org'],
+    ['http://store.example.org:7200/repositories/aya', 'store.example.org:7200'],
+    ['https://STORE.example.org:443/repositories/aya', 'store.example.org'],
+    ['http://[2001:db8::7]:7200/repositories/aya', '[2001:db8::7]:7200'],
+  ])('names the server of %s as %s', (url, host) => {
+    expect(storeHost({ url })).toBe(host)
+  })
+
+  it('shows an address it cannot read as it is, and nothing for none', () => {
+    expect(storeHost({ url: ' not an address ' })).toBe('not an address')
+    expect(storeHost({})).toBe('')
+    expect(storeHost(null)).toBe('')
   })
 })
 

@@ -1,9 +1,15 @@
 <script setup>
 import { computed, ref } from 'vue'
 import { storeToRefs } from 'pinia'
+import ExternalStoreWarning from '@/components/ExternalStoreWarning.vue'
 import { useModalFocus } from '@/composables/useModalFocus'
 import { useWorkflowEntry } from '@/composables/useWorkflowEntry'
-import { DEFAULT_TARGET_STANDARD, projectName, projectVersion } from '@/lib/project'
+import {
+  DEFAULT_TARGET_STANDARD,
+  isExternalStore,
+  projectName,
+  projectVersion,
+} from '@/lib/project'
 import { workflowById } from '@/lib/workflows'
 import { useProjectStore } from '@/stores/project'
 import { useStatusStore } from '@/stores/status'
@@ -29,6 +35,14 @@ const isOpen = computed(() => Boolean(question.value))
 const kind = computed(() => question.value?.kind)
 const incoming = computed(() => question.value?.check?.project || {})
 const incomingStore = computed(() => question.value?.check?.store || {})
+// Whether opening the map moves the work, and so the data, to a store on
+// another server: every question but the one about the open project's own
+// map on its own store, and the one about a map for another workflow.
+const movesToAnotherServer = computed(
+  () =>
+    ['no-project', 'other-project', 'other-store'].includes(kind.value) &&
+    isExternalStore(incomingStore.value)
+)
 const incomingLabel = computed(() =>
   [projectName(incoming.value), projectVersion(incoming.value)].filter(Boolean).join(' · ')
 )
@@ -180,6 +194,12 @@ async function download() {
           <strong>{{ incomingStore.repository }}</strong> ·
           <span class="upload-question-url">{{ incomingStore.url }}</span>
         </p>
+
+        <ExternalStoreWarning
+          v-if="movesToAnotherServer"
+          :store="incomingStore"
+          :store-label="storeLabel"
+        />
 
         <div
           v-if="kind !== 'no-project' && kind !== 'other-standard'"

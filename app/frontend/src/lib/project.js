@@ -67,6 +67,25 @@ export function sameStore(a, b) {
   return Boolean(a && b && a.url === b.url && a.repository === b.repository)
 }
 
+// Whether a store description is of a store on another server than
+// Flyover's configured one, as the server says (see store_selection.py).
+// Work on such a store sends the data there: Flyover asks before it opens a
+// project on one.
+export function isExternalStore(store) {
+  return store?.external === true
+}
+
+// The server a store is on, as a warning names it: its host, with the port
+// when its address names one.
+export function storeHost(store) {
+  const address = text(store?.url)
+  try {
+    return new URL(address).host || address
+  } catch {
+    return address
+  }
+}
+
 // The name the status bar shows: the map's own name, else its schema's,
 // else the file's, else `fallback`. The template's placeholder name counts
 // as no name.

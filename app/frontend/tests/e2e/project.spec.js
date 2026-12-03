@@ -32,6 +32,17 @@ async function otherProject() {
   return map
 }
 
+// A map whose endpoint names a store on another server than the stack's.
+async function onAnotherServer(host) {
+  const map = await centreA()
+  map.endpoint = `http://${host}:7200/repositories/aya/statements`
+  return map
+}
+
+// The server the test stack lets a map name (docker-compose.test.yml sets
+// FLYOVER_ALLOWED_STORE_HOSTS); no store answers there, and none has to.
+const ALLOWED_STORE_HOST = 'allowed-store.test'
+
 function asFile(map, name) {
   return { name, mimeType: 'application/ld+json', buffer: Buffer.from(JSON.stringify(map)) }
 }
@@ -227,6 +238,63 @@ test.describe('Projects', () => {
     await expect(statusBar(page)).toContainText(new RegExp(`Project:\\s*${CENTRE_A}`))
     server = await (await page.request.get('/api/v1/project')).json()
     expect(server.project.name).toBe(CENTRE_A)
+  })
+
+  test('a map that names a store on a server the installation does not allow is refused', async ({
+    page,
+  }) => {
+    await page.goto('/rdf')
+    await openFromPicker(page, await onAnotherServer('elsewhere.test'), 'elsewhere.jsonld')
+
+    const errors = picker(page).locator('.project-picker-errors')
+    await expect(errors).toContainText(
+      "This installation does not allow the store the map's endpoint names."
+    )
+    await expect(errors).toContainText('add elsewhere.test to FLYOVER_ALLOWED_STORE_HOSTS')
+    // Nothing opened, in the browser or on the server.
+    await expect(picker(page)).toBeVisible()
+    const server = await (await page.request.get('/api/v1/project')).json()
+    expect(server.project).toBe(null)
+    expect(server.store.repository).toBe('userRepo')
+  })
+
+  test('a map that names a store on an allowed server asks before the data goes there', async ({
+    page,
+  }) => {
+    const map = await onAnotherServer(ALLOWED_STORE_HOST)
+    const check = await (
+      await page.request.post('/api/v1/project/check', { data: { mapping: map } })
+    ).json()
+    test.skip(
+      !check.valid,
+      `This stack does not allow a store on ${ALLOWED_STORE_HOST} (docker-compose.test.yml does).`
+    )
+    expect(check.store.external).toBe(true)
+
+    await page.goto('/rdf')
+    await openFromPicker(page, map, 'allowed.jsonld')
+
+    // A new browser holds no map to replace: the question is only about
+    // where the data would go.
+    const dialog = picker(page)
+    const warning = dialog.locator('.external-store-warning')
+    await expect(warning).toContainText(
+      `This RDF store is on another server: ${ALLOWED_STORE_HOST}:7200`
+    )
+    await expect(warning).toContainText(`are sent to ${ALLOWED_STORE_HOST}:7200`)
+    await expect(dialog.getByRole('button', { name: 'Download the current map' })).toHaveCount(0)
+    await expect(
+      dialog.getByRole('button', { name: `Open the project on ${ALLOWED_STORE_HOST}:7200` })
+    ).toBeVisible()
+    let server = await (await page.request.get('/api/v1/project')).json()
+    expect(server.project).toBe(null)
+
+    // Going back opens nothing.
+    await dialog.getByRole('button', { name: 'Back', exact: true }).click()
+    await expect(warning).toHaveCount(0)
+    server = await (await page.request.get('/api/v1/project')).json()
+    expect(server.project).toBe(null)
+    expect(server.store.repository).toBe('userRepo')
   })
 
   test('an opened project shows in the status bar and survives a reload', async ({ page }) => {

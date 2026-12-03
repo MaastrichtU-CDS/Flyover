@@ -101,6 +101,10 @@ const storeTip = computed(() => {
   if (!store.value) return 'Flyover has not heard from the server yet.'
   const lines = [store.value.url]
   if (store.value.source === 'project') lines.push("Named by the open project's map.")
+  // The data goes where the store is: said for as long as it is in use.
+  if (store.value.external) {
+    lines.push("On another server than Flyover's configured store: the data is sent there.")
+  }
   if (storeStatus.value.state === 'starting') {
     lines.push('Flyover is starting the store; this can take a minute.')
   }
