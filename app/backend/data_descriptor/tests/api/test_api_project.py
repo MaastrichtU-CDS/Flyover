@@ -21,7 +21,7 @@ from services import project_service
 from services.project_service import MapFetchError, MapFileChoice
 from services.store_launcher import LauncherError
 from services.store_lifecycle import StoreLifecycle
-from services.store_selection import LOCALHOST_NOTE
+from services.store_selection import LOCALHOST_NOTE, PUBLIC_ADDRESS_NOTE
 from tests.api.support import REPO, STORE_URL, build_api_app, valid_mapping
 
 PROJECT_STORE = "http://rdf-store.test:7200"  # what valid_mapping()'s endpoint names
@@ -31,6 +31,7 @@ CONFIGURED_STORE = {
     "url": f"{STORE_URL}/repositories/{REPO}",
     "source": "configured",
     "note": "",
+    "external": False,
 }
 
 
@@ -118,6 +119,8 @@ class TestTheOpenProject:
             "url": f"{PROJECT_STORE}/repositories/userRepo",
             "source": "project",
             "note": "",
+            # Another server than the configured store's: the data goes there.
+            "external": True,
         }
         # Working without a project would mean the configured store.
         assert described["configuredStore"] == CONFIGURED_STORE
@@ -209,6 +212,8 @@ class TestOpeningAProject:
             "url": "http://localhost:7200/repositories/aya",
             "source": "project",
             "note": LOCALHOST_NOTE,
+            # Another repository, on the configured store's own server.
+            "external": False,
         }
         # ...and reached at the configured store's address.
         assert selection.current.base_url == STORE_URL
@@ -318,6 +323,146 @@ class TestOpeningAProject:
         assert reason in error["message"]
         assert selection.current == selection.configured
 
+    def test_a_store_on_a_server_the_installation_does_not_allow_is_refused(
+        self, client, selection, session_cache, state_file
+    ):
+        endpoint = (
+            "https://flyover:s3cret@elsewhere.example.net:7200/repositories/aya"
+            "/statements"
+        )
+
+        response = _put(client, _with_endpoint(endpoint))
+
+        assert response.status_code == 400
+        body = response.get_json()
+        assert body == {
+            "error": (
+                "This installation does not allow the store the map's endpoint "
+                "names."
+            ),
+            "validation_errors": [
+                {
+                    "path": "endpoint",
+                    "severity": "error",
+                    "message": (
+                        "The endpoint https://elsewhere.example.net:7200/"
+                        "repositories/aya/statements is on elsewhere.example.net, "
+                        "which is neither Flyover's configured store nor a server "
+                        "this installation lets a map send data to."
+                    ),
+                    "suggestion": (
+                        "Leave the endpoint empty to use Flyover's configured "
+                        "store, or ask whoever installed Flyover to add "
+                        "elsewhere.example.net to FLYOVER_ALLOWED_STORE_HOSTS."
+                    ),
+                    "value": (
+                        "https://elsewhere.example.net:7200/repositories/aya"
+                        "/statements"
+                    ),
+                }
+            ],
+        }
+        # Nothing changed: no project, no other store, nothing written.
+        assert session_cache.jsonld_mapping is None
+        assert selection.current == selection.configured
+        assert not os.path.exists(state_file)
+
+    @pytest.mark.parametrize(
+        "endpoint",
+        [
+            "http://rdf-store.test.evil.example/repositories/aya",
+            "http://evil-rdf-store.test/repositories/aya",
+            "http://sub.rdf-store.test/repositories/aya",
+            "http://10.0.0.5:7200/repositories/aya",
+            "http://[2001:db8::7]:7200/repositories/aya",
+        ],
+    )
+    def test_a_server_that_only_looks_like_an_allowed_one_is_refused(
+        self, client, selection, endpoint
+    ):
+        response = _put(client, _with_endpoint(endpoint))
+
+        assert response.status_code == 400
+        assert "does not allow the store" in response.get_json()["error"]
+        assert selection.current == selection.configured
+
+    def test_an_installation_allows_no_other_server_until_it_names_one(
+        self, doubles, spa_dir
+    ):
+        # The settings Flyover starts with: no allowed store hosts.
+        settings = replace(doubles.settings, allowed_store_hosts=())
+        app = create_app(settings, context=doubles.context(), spa_dir=str(spa_dir))
+        client = app.test_client()
+        selection = app.config["APP_CONTEXT"]["store_selection"]
+
+        refused = _put(client)  # the fixture map names rdf-store.test
+
+        assert refused.status_code == 400
+        [error] = refused.get_json()["validation_errors"]
+        assert (
+            "add rdf-store.test to FLYOVER_ALLOWED_STORE_HOSTS" in error["suggestion"]
+        )
+        assert selection.current == selection.configured
+
+        # The configured store's own server needs no leave: another of its
+        # repositories, by its address or as localhost, and no endpoint at all.
+        for endpoint, repository in [
+            (f"{STORE_URL}/repositories/aya/statements", "aya"),
+            ("http://localhost:7200/repositories/local", "local"),
+            (None, REPO),
+        ]:
+            opened = _put(client, _with_endpoint(endpoint))
+
+            assert opened.status_code == 200, endpoint
+            assert opened.get_json()["store"]["repository"] == repository
+            assert opened.get_json()["store"]["external"] is False
+            assert selection.current.base_url == STORE_URL
+
+    def test_an_installation_may_allow_any_server(self, doubles, spa_dir):
+        settings = replace(doubles.settings, allowed_store_hosts=("*",))
+        app = create_app(settings, context=doubles.context(), spa_dir=str(spa_dir))
+
+        opened = _put(
+            app.test_client(),
+            _with_endpoint("https://elsewhere.example.net/repositories/aya"),
+        )
+
+        assert opened.status_code == 200
+        assert opened.get_json()["store"]["external"] is True
+
+    def test_the_configured_store_named_by_its_public_address_is_the_configured_one(
+        self, doubles, spa_dir
+    ):
+        # Its users reach the store at an address of its own, which a map
+        # written at the site may name.
+        settings = replace(
+            doubles.settings,
+            rdf_store_public_url="https://graphdb.hospital.example",
+            allowed_store_hosts=(),
+        )
+        app = create_app(settings, context=doubles.context(), spa_dir=str(spa_dir))
+        selection = app.config["APP_CONTEXT"]["store_selection"]
+
+        opened = _put(
+            app.test_client(),
+            _with_endpoint(
+                "https://GraphDB.hospital.example:443/repositories/aya/statements"
+            ),
+        )
+
+        assert opened.status_code == 200
+        assert opened.get_json()["store"] == {
+            "kind": "rdf-store",
+            "repository": "aya",
+            "url": "https://graphdb.hospital.example/repositories/aya",
+            "source": "project",
+            "note": PUBLIC_ADDRESS_NOTE,
+            "external": False,
+        }
+        # Reached where the app reaches the configured store.
+        assert selection.current.base_url == STORE_URL
+        assert selection.current.repository == "aya"
+
     @pytest.mark.parametrize(
         "body", [{}, {"mapping": "a map"}, {"mapping": ["a", "map"]}, ["mapping"]]
     )
@@ -420,11 +565,36 @@ class TestCheckingAMap:
                 "url": f"{PROJECT_STORE}/repositories/userRepo",
                 "source": "project",
                 "note": "",
+                "external": True,
             },
         }
         assert session_cache.jsonld_mapping is None
         assert selection.current == selection.configured
         assert not os.path.exists(state_file)
+
+    def test_a_store_that_is_not_allowed_is_an_answer_with_what_to_do(
+        self, client, selection
+    ):
+        response = client.post(
+            "/api/v1/project/check",
+            json={
+                "mapping": _with_endpoint(
+                    "https://elsewhere.example.net/repositories/aya"
+                )
+            },
+        )
+
+        assert response.status_code == 200
+        body = response.get_json()
+        assert body["valid"] is False
+        assert body["error"] == (
+            "This installation does not allow the store the map's endpoint names."
+        )
+        [error] = body["validation_errors"]
+        assert error["path"] == "endpoint"
+        assert "elsewhere.example.net" in error["message"]
+        assert "FLYOVER_ALLOWED_STORE_HOSTS" in error["suggestion"]
+        assert selection.current == selection.configured
 
     def test_a_map_that_cannot_be_opened_is_answered_with_the_reasons(self, client):
         mapping = valid_mapping()
@@ -643,8 +813,23 @@ class TestAProjectOutlivesItsWorker:
             {"version": 2, "token": "t", "mapping": valid_mapping()},
             # A choice for a workflow this release has not built.
             {"route": "standard", "workflow": "omop"},
+            # A store on a server the installation does not (or no longer)
+            # allow.
+            {
+                "token": "t",
+                "mapping": {
+                    **valid_mapping(),
+                    "endpoint": "https://elsewhere.example.net/repositories/aya",
+                },
+            },
         ],
-        ids=["invalid map", "not a map", "other version", "workflow not built"],
+        ids=[
+            "invalid map",
+            "not a map",
+            "other version",
+            "workflow not built",
+            "store not allowed",
+        ],
     )
     def test_a_saved_project_this_release_cannot_open_means_no_project(
         self, doubles, spa_dir, state_file, saved, caplog

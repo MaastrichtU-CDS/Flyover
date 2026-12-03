@@ -126,6 +126,11 @@ def block_network(monkeypatch) -> List[Any]:
 # ---------------------------------------------------------------------------
 
 
+# The servers, besides the configured store's, that this layer's projects
+# name: the installation under test lets a map move the work to them.
+PROJECT_STORE_HOSTS = ("rdf-store.test", "store.example.org")
+
+
 def api_settings(work_dir: Path) -> AppSettings:
     """Settings that keep every file the app writes inside ``work_dir``."""
     root = work_dir / "root"
@@ -136,6 +141,7 @@ def api_settings(work_dir: Path) -> AppSettings:
         root_dir=str(root) + os.sep,
         child_dir="data_descriptor",
         upload_folder=str(work_dir / "uploads"),
+        allowed_store_hosts=PROJECT_STORE_HOSTS,
     )
 
 

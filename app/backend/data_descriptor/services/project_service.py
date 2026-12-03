@@ -9,7 +9,9 @@ project's working copy; the server keeps what it needs to work on it:
 - the map, as the session's map (``jsonld_mapping``), so the steps that read
   the session's map use the project's;
 - the RDF store the map's top-level ``endpoint`` names (the configured store
-  when it names none), so every step works on the project's data.
+  when it names none), so every step works on the project's data. A store
+  on another server only opens when the installation allows that server
+  (see ``services/store_selection.py``).
 
 Every choice is for a workflow: a project for the one its map's
 ``targetStandard`` names, or working without one for the one the user
@@ -45,7 +47,12 @@ from urllib.parse import unquote, urlsplit
 import requests
 
 from loaders import JSONLDMapping
-from services.store_selection import StoreAddress, StoreSelection, store_for_endpoint
+from services.store_selection import (
+    STORE_HOSTS_SETTING,
+    StoreAddress,
+    StoreNotAllowed,
+    StoreSelection,
+)
 from utils.raw_file_address import (
     ZenodoRecord,
     raw_file_address,
@@ -390,7 +397,29 @@ class ProjectService:
             raise ProjectError(f"The map could not be read: {error}") from None
         endpoint = mapping.get("endpoint")
         try:
-            store = store_for_endpoint(endpoint, self._selection.configured)
+            store = self._selection.for_endpoint(endpoint)
+        except StoreNotAllowed as refused:
+            shown = without_credentials(str(endpoint))
+            raise ProjectError(
+                "This installation does not allow the store the map's endpoint names.",
+                [
+                    {
+                        "path": "endpoint",
+                        "severity": "error",
+                        "message": (
+                            f"The endpoint {shown} is on {refused.host}, which is "
+                            "neither Flyover's configured store nor a server this "
+                            "installation lets a map send data to."
+                        ),
+                        "suggestion": (
+                            "Leave the endpoint empty to use Flyover's configured "
+                            "store, or ask whoever installed Flyover to add "
+                            f"{refused.host} to {STORE_HOSTS_SETTING}."
+                        ),
+                        "value": shown,
+                    }
+                ],
+            ) from None
         except ValueError as reason:
             shown = without_credentials(str(endpoint))
             raise ProjectError(

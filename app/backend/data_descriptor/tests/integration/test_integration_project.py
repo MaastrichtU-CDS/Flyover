@@ -179,6 +179,131 @@ class TestAProjectsStore:
         assert not rdf_store.calls and not project_store.calls
 
 
+OTHER_BASE_URL = "http://elsewhere.test:7200"
+OTHER_ENDPOINT = f"{OTHER_BASE_URL}/repositories/otherRepo/statements"
+
+
+@pytest.fixture
+def other_store(web, rdf_store) -> FakeRdfStore:
+    """A store on a server the installation does not let a map name. It
+    answers all the same, so a request that reached it shows."""
+    store = _fake_store(OTHER_BASE_URL, "otherRepo")
+    store.seed_table(TABLE, TABLE_COLUMNS)
+    store.install(web)
+    return store
+
+
+class TestAStoreTheInstallationDoesNotAllow:
+    """A map names its store, so a map from somewhere else could send a
+    centre's data to a server of its writer's choosing. Only the configured
+    store's server and the ones the installation lists are used."""
+
+    def test_a_map_that_names_it_opens_no_project_and_reaches_no_store(
+        self, client, rdf_store, other_store
+    ):
+        response = client.put(
+            "/api/v1/project",
+            json={"mapping": _project_map(OTHER_ENDPOINT), "token": "t1"},
+        )
+
+        assert response.status_code == 400
+        body = response.get_json()
+        assert body["error"] == (
+            "This installation does not allow the store the map's endpoint names."
+        )
+        [error] = body["validation_errors"]
+        assert "add elsewhere.test to FLYOVER_ALLOWED_STORE_HOSTS" in (
+            error["suggestion"]
+        )
+        assert client.get("/api/v1/project").get_json()["project"] is None
+        assert not other_store.calls
+
+    def test_the_steps_stay_on_the_configured_store(
+        self, client, rdf_store, other_store, fake_curl
+    ):
+        client.put(
+            "/api/v1/project",
+            json={"mapping": _project_map(OTHER_ENDPOINT), "token": "t1"},
+        )
+
+        exists = client.get("/api/check-graph-exists").get_json()
+        client.post(
+            "/upload",
+            data={"fileType": "CSV", "csvFile": (BytesIO(CSV_BYTES), f"{TABLE}.csv")},
+            content_type="multipart/form-data",
+        )
+
+        assert exists == {"exists": False}
+        assert rdf_store.asks
+        assert fake_curl.uploads
+        assert all(u.url.startswith(rdf_store.base_url) for u in fake_curl.uploads)
+        assert not other_store.calls
+
+    def test_it_does_not_replace_the_project_that_is_open(
+        self, client, rdf_store, project_store, other_store
+    ):
+        _open(client)
+        _forget_traffic(rdf_store, project_store)
+
+        response = client.put(
+            "/api/v1/project",
+            json={"mapping": _project_map(OTHER_ENDPOINT), "token": "t2"},
+        )
+        exists = client.get("/api/check-graph-exists").get_json()
+
+        assert response.status_code == 400
+        assert exists == {"exists": True}
+        assert project_store.asks
+        assert not other_store.calls and not rdf_store.calls
+
+    def test_checking_such_a_map_reaches_no_store(self, client, rdf_store, other_store):
+        response = client.post(
+            "/api/v1/project/check", json={"mapping": _project_map(OTHER_ENDPOINT)}
+        )
+
+        assert response.status_code == 200
+        assert response.get_json()["valid"] is False
+        assert not other_store.calls and not rdf_store.calls
+
+    def test_an_installation_that_lists_it_uses_it(
+        self, tmp_path, rdf_store, other_store
+    ):
+        allowing = build_app(
+            tmp_path / "allowing", rdf_store, allowed_store_hosts=("elsewhere.test",)
+        ).test_client()
+
+        response = allowing.put(
+            "/api/v1/project",
+            json={"mapping": _project_map(OTHER_ENDPOINT), "token": "t1"},
+        )
+        exists = allowing.get("/api/check-graph-exists").get_json()
+
+        assert response.status_code == 200, response.get_json()
+        assert response.get_json()["store"]["external"] is True
+        assert exists == {"exists": True}
+        assert other_store.asks and not rdf_store.calls
+
+    def test_an_installation_starts_out_with_no_other_server_than_its_own(
+        self, tmp_path, rdf_store, project_store
+    ):
+        strict = build_app(
+            tmp_path / "strict", rdf_store, allowed_store_hosts=()
+        ).test_client()
+
+        response = strict.put(
+            "/api/v1/project",
+            json={
+                "mapping": _project_map(
+                    f"{PROJECT_BASE_URL}/repositories/{PROJECT_REPO}/statements"
+                ),
+                "token": "t1",
+            },
+        )
+
+        assert response.status_code == 400
+        assert not project_store.calls
+
+
 class TestTheStoreStatus:
     def test_the_configured_store_answers(self, client, rdf_store):
         client.delete("/api/v1/project")

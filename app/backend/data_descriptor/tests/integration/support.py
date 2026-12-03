@@ -551,13 +551,22 @@ class FakeCurl:
 # ---------------------------------------------------------------------------
 
 
+PROJECT_STORE_HOST = "project-store.test"
+"""The one server, besides the configured store's, that the app under test
+lets a project's map name (``FLYOVER_ALLOWED_STORE_HOSTS``)."""
+
+
 def build_app(work_dir: Path, store: FakeRdfStore, **settings: Any) -> Flask:
     """Build the app ``create_app()`` builds, pointed at the fake store.
 
     ``work_dir`` replaces the ``/app/`` root the Docker image uses: the
     triplifier writes its output there and uploads are saved under it.
-    ``settings`` sets more of the app's settings (a store launcher's URL).
+    ``settings`` sets more of the app's settings (a store launcher's URL),
+    or other ones than the test app's own: it allows a project's map to name
+    the store on ``PROJECT_STORE_HOST``, which an installation does not
+    until it says so.
     """
+    settings.setdefault("allowed_store_hosts", (PROJECT_STORE_HOST,))
     root_dir = str(work_dir / "root") + os.sep
     child_dir = "data_descriptor"
     upload_folder = work_dir / "uploads"

@@ -18,7 +18,7 @@ wiring production uses.
 import json
 import os
 from dataclasses import dataclass
-from typing import Any, Dict, Mapping, Optional
+from typing import Any, Dict, Mapping, Optional, Tuple
 from urllib.parse import urlsplit
 
 import gevent
@@ -49,6 +49,7 @@ from services.store_selection import (
     pin_store,
 )
 from services.suggestions import SuggestionService
+from utils.allowed_hosts import parse_allowed_hosts
 from utils.response_compression import FlyoverCompress
 from utils.rdf_store_url import normalise_rdf_store_base_url
 from utils.session_helpers import get_semantic_map_for_annotation
@@ -77,6 +78,9 @@ class AppSettings:
             starts the local store once a user chooses to work on it; empty
             where the stack runs none, and then the store counts as running.
         rdf_store_module: The launcher's name for the local RDF store.
+        allowed_store_hosts: The servers, besides the configured store's,
+            that a project's map may move the work to (and so send the data
+            to); none unless the installation names them.
     """
 
     rdf_store_url: str
@@ -87,6 +91,7 @@ class AppSettings:
     rdf_store_public_url: str = ""
     store_launcher_url: str = ""
     rdf_store_module: str = "rdf-store"
+    allowed_store_hosts: Tuple[str, ...] = ()
 
     @property
     def state_file(self) -> str:
@@ -111,6 +116,13 @@ class AppSettings:
             "rdf_store_module": (env.get("FLYOVER_RDF_STORE_MODULE") or "").strip()
             or "rdf-store",
         }
+        # What a project's map may make Flyover reach (see
+        # utils/allowed_hosts.py).
+        reach = {
+            "allowed_store_hosts": parse_allowed_hosts(
+                env.get("FLYOVER_ALLOWED_STORE_HOSTS")
+            ),
+        }
         if rdf_store_url and repo:
             # Assume it is running in Docker
             child_dir = "data_descriptor"
@@ -122,6 +134,7 @@ class AppSettings:
                 upload_folder=os.path.join(child_dir, "static", "files"),
                 rdf_store_public_url=normalise_rdf_store_base_url(public_url, repo),
                 **launcher,
+                **reach,
             )
         # Assume it is not running in Docker
         child_dir = "."
@@ -133,6 +146,7 @@ class AppSettings:
             upload_folder=os.path.join(child_dir, "static", "files"),
             rdf_store_public_url=normalise_rdf_store_base_url(public_url, "userRepo"),
             **launcher,
+            **reach,
         )
 
 
@@ -237,7 +251,8 @@ def build_app_context(
                 settings.rdf_store_url,
                 settings.repo,
                 public_base_url=settings.rdf_store_public_url,
-            )
+            ),
+            allowed_hosts=settings.allowed_store_hosts,
         )
     )
     rdf_store_service = (

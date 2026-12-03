@@ -10,6 +10,7 @@ import json
 import os
 import subprocess
 import sys
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import create_autospec
 
@@ -145,6 +146,48 @@ class TestSettingsFromTheEnvironment:
         monkeypatch.setenv("FLYOVER_REPOSITORY_NAME", "envRepo")
 
         assert AppSettings.from_env().repo == "envRepo"
+
+
+IN_DOCKER = {
+    "FLYOVER_RDF_STORE_URL": "http://rdf-store:7200",
+    "FLYOVER_REPOSITORY_NAME": "userRepo",
+}
+IN_DOCKER_OR_NOT = pytest.mark.parametrize(
+    "base", [IN_DOCKER, {}], ids=["docker", "local"]
+)
+
+
+class TestTheStoreServersAMapMayName:
+    """``FLYOVER_ALLOWED_STORE_HOSTS``, in and outside Docker."""
+
+    @IN_DOCKER_OR_NOT
+    def test_an_installation_that_says_nothing_allows_no_other_server(self, base):
+        assert AppSettings.from_env(dict(base)).allowed_store_hosts == ()
+
+    @IN_DOCKER_OR_NOT
+    def test_the_servers_it_lists_are_read(self, base):
+        settings = AppSettings.from_env(
+            {
+                **base,
+                "FLYOVER_ALLOWED_STORE_HOSTS": "store.hospital.example, *.aya.example",
+            }
+        )
+
+        assert settings.allowed_store_hosts == (
+            "store.hospital.example",
+            "*.aya.example",
+        )
+
+    def test_an_entry_that_is_no_host_is_left_out(self):
+        settings = AppSettings.from_env(
+            {
+                **IN_DOCKER,
+                "FLYOVER_ALLOWED_STORE_HOSTS": "store.example.org, store_two!",
+            }
+        )
+
+        # A typing error allows less, never more.
+        assert settings.allowed_store_hosts == ("store.example.org",)
 
 
 class TestTheDefaultWiring:
@@ -283,6 +326,17 @@ class TestTheSelectedStore:
 
         assert context["store_selection"] is selection
         assert context["rdf_store_service"].rdf_store_url == "http://elsewhere:7200"
+
+
+class TestTheAllowedStoreServers:
+    def test_the_store_selection_gets_the_installations_list(self, tmp_path):
+        settings = replace(
+            api_settings(tmp_path), allowed_store_hosts=("store.hospital.example",)
+        )
+
+        selection = build_app_context(settings)["store_selection"]
+
+        assert selection.allowed_hosts == ("store.hospital.example",)
 
 
 class TestTheDefaultHelpers:

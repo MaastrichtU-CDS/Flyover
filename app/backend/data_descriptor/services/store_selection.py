@@ -6,6 +6,12 @@ Flyover starts on the store its settings name (``FLYOVER_RDF_STORE_URL`` and
 its map's top-level ``endpoint``; while it is open, every step (ingest,
 describe, annotate, share and the suggestions) works on that store instead.
 
+A map can only move the work to a store on another server when whoever
+installed Flyover allows that server (``FLYOVER_ALLOWED_STORE_HOSTS``): every
+step writes to the store in use, so a map that named any server it liked
+could send a site's data anywhere. A repository on the configured store's own
+server needs no such leave.
+
 ``StoreSelection`` holds the choice. ``SelectedStoreService`` stands in the
 app context where the store service used to be: it hands every call to the
 service of the selected store, and a request keeps the store it started on,
@@ -14,11 +20,13 @@ request over two stores.
 """
 
 from dataclasses import dataclass
-from typing import Any, Callable, Dict, Optional, Tuple
+from typing import Any, Callable, Dict, Optional, Sequence, Tuple
+from urllib.parse import urlsplit
 
 from flask import g, has_request_context
 
 from services.rdf_store_service import RDFStoreService
+from utils.allowed_hosts import host_is_allowed
 from utils.rdf_store_url import (
     build_repository_endpoint,
     names_this_machine,
@@ -36,6 +44,14 @@ LOCALHOST_NOTE = (
     "Flyover's container is the container itself, so Flyover uses its "
     "configured store with the map's repository."
 )
+
+# A map may name the configured store as its users reach it.
+PUBLIC_ADDRESS_NOTE = (
+    "The map's endpoint names Flyover's configured store by the address its "
+    "users reach it at, so Flyover uses that store with the map's repository."
+)
+STORE_HOSTS_SETTING = "FLYOVER_ALLOWED_STORE_HOSTS"
+_DEFAULT_PORTS = {"http": 80, "https": 443}
 
 # The name the store a request works on is kept under in flask.g.
 _REQUEST_STORE = "flyover_store_address"
@@ -55,6 +71,8 @@ class StoreAddress:
         public_base_url: The same server's base URL as its users reach it,
             for showing; empty when that is ``base_url``. Inside Docker the
             app reaches the configured store by its service name.
+        external: Whether the store is on another server than the configured
+            store's, so working on it sends the data there.
     """
 
     base_url: str
@@ -62,6 +80,7 @@ class StoreAddress:
     source: str = CONFIGURED
     note: str = ""
     public_base_url: str = ""
+    external: bool = False
 
     @property
     def key(self) -> Tuple[str, str]:
@@ -89,32 +108,78 @@ class StoreAddress:
             "url": without_credentials(shown),
             "source": self.source,
             "note": self.note,
+            "external": self.external,
         }
 
 
+class StoreNotAllowed(ValueError):
+    """A map's endpoint names a store on a server this installation does not
+    let a map move the work to; ``host`` is that server's."""
+
+    def __init__(self, host: str):
+        super().__init__(f"this installation does not allow a store on {host}")
+        self.host = host
+
+
+def _server(base_url: str) -> Tuple[str, str, Optional[int], str]:
+    """What tells one store server from another: scheme, host, port and
+    path, without credentials, and with the scheme's own port filled in."""
+    parts = urlsplit(normalise_rdf_store_base_url(base_url) or "")
+    scheme = parts.scheme.lower()
+    try:
+        port = parts.port
+    except ValueError:
+        port = None
+    return (
+        scheme,
+        (parts.hostname or "").lower(),
+        port or _DEFAULT_PORTS.get(scheme),
+        parts.path.rstrip("/"),
+    )
+
+
 def store_for_endpoint(
-    endpoint: Optional[str], configured: StoreAddress
+    endpoint: Optional[str],
+    configured: StoreAddress,
+    allowed_hosts: Sequence[str] = (),
 ) -> StoreAddress:
     """The store a map's top-level ``endpoint`` names.
 
     An empty or missing endpoint means the configured store. A localhost or
     loopback endpoint means the configured store too, with the repository
     the map names: such endpoints are written for the annotation tool run on
-    the host, and inside Flyover's container localhost is the container.
+    the host, and inside Flyover's container localhost is the container. So
+    does an endpoint that names the configured store by the address its
+    users reach it at.
+
+    Any other server is one the work would move to, data and all: its host
+    has to be in ``allowed_hosts`` (see ``utils.allowed_hosts``), and the
+    address that comes back says it is ``external``.
 
     Raises:
+        StoreNotAllowed: the endpoint names a server that is not allowed.
         ValueError: when the endpoint cannot be used; the message says why.
     """
     if endpoint is None or not str(endpoint).strip():
         return configured
     base_url, repository = repository_of_endpoint(str(endpoint))
-    note, public_base_url = "", ""
+    note, public_base_url, external = "", "", False
     if names_this_machine(base_url):
         # Shown as its users know it: the configured store's public address,
         # else the localhost address the map wrote.
         public_base_url = configured.public_base_url or base_url
         base_url, note = configured.base_url, LOCALHOST_NOTE
-    found = StoreAddress(base_url, repository, PROJECT, note, public_base_url)
+    elif configured.public_base_url and _server(base_url) == _server(
+        configured.public_base_url
+    ):
+        public_base_url = configured.public_base_url
+        base_url, note = configured.base_url, PUBLIC_ADDRESS_NOTE
+    elif _server(base_url) != _server(configured.base_url):
+        host = urlsplit(base_url).hostname or ""
+        if not host_is_allowed(host, allowed_hosts):
+            raise StoreNotAllowed(host)
+        external = True
+    found = StoreAddress(base_url, repository, PROJECT, note, public_base_url, external)
     if found.same_store(configured):
         return StoreAddress(
             configured.base_url, repository, CONFIGURED, note, public_base_url
@@ -126,15 +191,18 @@ class StoreSelection:
     """The store the app works on: the configured one or an open project's.
 
     It keeps one store service per store, so every caller that asks for the
-    same store shares one service.
+    same store shares one service. ``allowed_hosts`` lists the servers,
+    besides the configured store's, that a project's map may name.
     """
 
     def __init__(
         self,
         configured: StoreAddress,
         service_factory: Callable[[str, str], Any] = RDFStoreService,
+        allowed_hosts: Sequence[str] = (),
     ):
         self.configured = configured
+        self.allowed_hosts = tuple(allowed_hosts)
         self._current = configured
         self._service_factory = service_factory
         self._services: Dict[Tuple[str, str], Any] = {}
@@ -142,6 +210,11 @@ class StoreSelection:
     @property
     def current(self) -> StoreAddress:
         return self._current
+
+    def for_endpoint(self, endpoint: Optional[str]) -> StoreAddress:
+        """The store a map's ``endpoint`` names here (``store_for_endpoint``
+        with this installation's configured store and allowed servers)."""
+        return store_for_endpoint(endpoint, self.configured, self.allowed_hosts)
 
     def use(self, address: StoreAddress) -> None:
         """Work on ``address`` from the next request on."""
