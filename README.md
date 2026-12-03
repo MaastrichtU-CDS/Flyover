@@ -163,14 +163,21 @@ and **Exit RDF**, which goes back to the home page. Leaving the workflow, by **E
 asks whether to keep the RDF store running or stop it, when the store is Flyover's own and runs: **Keep it running**,
 **Stop the RDF store** (its data stays, but nothing can query it until it starts again), or **Stay**. The project stays remembered, to be offered first when you
 enter again. **Home** in the workflow's navigation bar stays inside the workflow, so clicking it
-shows a small notice beside **Exit RDF** on how to leave, each time until you click **Got it**. On the home page the
-strip names neither store nor project. Until you choose, it says **Waiting for a project choice**. While the store starts it says **Starting** (amber dot),
+shows a small notice beside **Exit RDF** on how to leave, each time until you click **Got it**. Until you choose, the
+strip says **Waiting for a project choice**. While the store starts it says **Starting** (amber dot),
 and the step pages that use the store wait in their place, opening once it answers; a page already open stays as it
 is. A store someone stopped reads **Stopped**, with a **Start** button there and on the pages that need it. Flyover checks the connection every minute while its tab is visible (every two seconds while the store starts), on
 every step, and when you click the status.
 Switching and leaving ask first and offer to download the current map, describe answers included. A choice lasts for
 the browser tab while it stays in the workflow, so a reload does not ask again; a new tab, or entering again from the
 home page, asks again. An open project stays remembered in the browser until you switch or leave it.
+
+Back on the home page, what you left is still loaded, and the page says so. The strip names the store Flyover still
+works on and where it stands, and the project this browser remembers, with **Continue in RDF** to go back in (the
+pop-up then offers that project first). The tile of the workflow you last used has a **Last used** mark showing above
+it, as a card behind the tile in a dotted line, with the project's name. The store's datasets, **Start** and **Switch
+project** stay inside the workflow. Only when there is nothing to go on with does the strip say **Choose a workflow to
+begin**.
 
 Clicking the store opens a small panel with the datasets in it (one per ingested table), their rows and whether they
 have been described and annotated. From there you can delete one dataset, every dataset (only Flyover's own graphs; the

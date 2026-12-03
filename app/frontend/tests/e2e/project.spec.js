@@ -18,6 +18,13 @@ const OTHER = 'E2E other project mapping'
 const picker = (page) => page.getByRole('dialog', { name: 'Choose a project' })
 const statusBar = (page) => page.locator('#project-status-bar')
 const heading = (page) => page.locator('h1').first()
+// How far down the page an element's top edge is, however far the page has
+// scrolled.
+const top = (locator) =>
+  locator.evaluate((element) => element.getBoundingClientRect().top + window.scrollY)
+// The id of the element on top at a point of the window.
+const elementAt = (page, x, y) =>
+  page.evaluate(([left, down]) => document.elementFromPoint(left, down)?.id, [x, y])
 
 async function centreA() {
   return JSON.parse(await fs.readFile(DEFAULT_MAPPING_JSONLD, 'utf8'))
@@ -82,7 +89,9 @@ test.describe('Projects', () => {
       'href',
       'https://www.ohdsi.org/'
     )
-    await expect(statusBar(page)).toHaveText(/Home\s*·\s*Choose a workflow to begin/)
+    // What else the strip says depends on what the stack was left with: see
+    // "the home page says what is still loaded" below.
+    await expect(statusBar(page).locator('#statusbar-home')).toContainText('Home')
     await expect(picker(page)).toHaveCount(0)
 
     // The workflows still under development say so, from a tile or the bar.
@@ -223,7 +232,16 @@ test.describe('Projects', () => {
       .getByRole('button', { name: 'Keep it running' })
       .click()
     await expect(page).toHaveURL(/\/$/)
-    await expect(statusBar(page)).toHaveText(/Choose a workflow to begin/)
+    // The home page says what is still loaded: the store, and the project.
+    await expect(statusBar(page).locator('#statusbar-store')).toHaveText(
+      /Home\s*·\s*RDF store\s*·\s*userRepo/
+    )
+    await expect(statusBar(page).locator('#statusbar-resume')).toHaveText(
+      new RegExp(`Project:\\s*${CENTRE_A}\\s*·\\s*v1\\.0\\.0\\s*·\\s*Continue in RDF`)
+    )
+    await expect(page.locator('#rdf-last-used')).toHaveText(
+      new RegExp(`Last used\\s*·\\s*${CENTRE_A}\\s*·\\s*v1\\.0\\.0`)
+    )
     // Leaving the workflow keeps the project open on the server.
     let server = await (await page.request.get('/api/v1/project')).json()
     expect(server.project.name).toBe(CENTRE_A)
@@ -238,6 +256,59 @@ test.describe('Projects', () => {
     await expect(statusBar(page)).toContainText(new RegExp(`Project:\\s*${CENTRE_A}`))
     server = await (await page.request.get('/api/v1/project')).json()
     expect(server.project.name).toBe(CENTRE_A)
+  })
+
+  test('the home page says what is still loaded, and leads back to it', async ({ page }) => {
+    // Work in the RDF workflow's standard flow, then leave it for the home page.
+    await page.goto('/rdf')
+    await picker(page).getByRole('button', { name: 'Continue without a project' }).click()
+    await statusBar(page).getByRole('button', { name: 'Exit RDF' }).click()
+    await page
+      .getByRole('dialog', { name: 'Leave the RDF workflow?' })
+      .getByRole('button', { name: 'Keep it running' })
+      .click()
+    await expect(page).toHaveURL(/\/$/)
+
+    // The strip names the store still in use, where it stands, and the way back.
+    await expect(statusBar(page).locator('#statusbar-store')).toHaveText(
+      /Home\s*·\s*RDF store\s*·\s*userRepo\s*·[\s\S]*Connected/
+    )
+    await expect(statusBar(page).locator('#statusbar-resume')).toHaveText(
+      /No project\s*·\s*Continue in RDF/
+    )
+    await expect(statusBar(page)).not.toContainText('Choose a workflow to begin')
+    // The workflow's own controls stay in the workflow.
+    await expect(statusBar(page).getByRole('button', { name: 'Exit RDF' })).toHaveCount(0)
+    await expect(statusBar(page).locator('#statusbar-store-button')).toHaveCount(0)
+
+    // The tile of the workflow last used says so, in a mark behind it: as
+    // wide as the tile, and showing above it.
+    const mark = page.locator('#rdf-last-used')
+    const tile = page.locator('#rdf-card')
+    await expect(mark).toHaveText('Last used')
+    await expect(page.locator('.workflow-last-used')).toHaveCount(1)
+    const markBox = await mark.boundingBox()
+    const tileBox = await tile.boundingBox()
+    expect(markBox.y).toBeLessThan(tileBox.y)
+    expect(markBox.y + markBox.height).toBeGreaterThanOrEqual(tileBox.y)
+    expect(markBox.x).toBeCloseTo(tileBox.x, 0)
+    expect(markBox.width).toBeCloseTo(tileBox.width, 0)
+    // Where the two overlap the tile lies on top, as over a card behind it.
+    const middle = tileBox.x + tileBox.width / 2
+    expect(await elementAt(page, middle, tileBox.y - 5)).toBe('rdf-last-used')
+    expect(await elementAt(page, middle, tileBox.y + 5)).toBe('rdf-card')
+    // It is the tile's own: it lifts with the tile under the pointer.
+    const [tileAtRest, markAtRest] = [await top(tile), await top(mark)]
+    await tile.hover()
+    await expect.poll(() => top(tile)).toBeCloseTo(tileAtRest - 5, 1)
+    expect(await top(mark)).toBeCloseTo(markAtRest - 5, 1)
+    await page.mouse.move(0, 0)
+
+    await statusBar(page).getByRole('button', { name: 'Continue in RDF' }).click()
+    await expect(picker(page)).toBeVisible()
+    await picker(page).getByRole('button', { name: 'Continue without a project' }).click()
+    await expect(page).toHaveURL(/\/rdf$/)
+    await expect(heading(page)).toHaveText('Flyover × RDF')
   })
 
   test('a map that names a store on a server the installation does not allow is refused', async ({

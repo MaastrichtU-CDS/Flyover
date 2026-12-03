@@ -144,6 +144,7 @@ describe('the project store', () => {
     setActivePinia(createPinia())
     rows.clear()
     sessionStorage.clear()
+    localStorage.clear()
     vi.clearAllMocks()
     FakeChannel.all = []
     vi.stubGlobal('BroadcastChannel', FakeChannel)
@@ -627,6 +628,131 @@ describe('the project store', () => {
       project.enterWorkflow('rdf')
       project.openPicker('switch')
       expect(project.picker).toEqual({ open: true, mode: 'switch', workflow: 'rdf', target: null })
+    })
+  })
+
+  describe('what a user left, for the home page', () => {
+    // The server's answer with the choice it keeps: its route and workflow.
+    function serveChosen(project = null, workflow = 'rdf') {
+      serve({ project })
+      const answerStatus = api.get.getMockImplementation()
+      api.get.mockImplementation(async (url) =>
+        url === '/api/v1/project' ? { data: chosen(project, workflow) } : answerStatus(url)
+      )
+    }
+
+    it('is nothing on a first visit', async () => {
+      const project = useProjectStore()
+      await project.init()
+
+      expect(project.lastWorkflow).toBe(null)
+      expect(project.serverWorkflow).toBe(null)
+      expect(project.resumeWorkflow).toBe(null)
+      expect(project.resumeProject).toBe(null)
+    })
+
+    it('is the workflow the browser was last in, kept past the tab', async () => {
+      const project = useProjectStore()
+      await project.init()
+
+      project.enterWorkflow('rdf')
+      project.exitWorkflow()
+
+      expect(project.workflow).toBe(null)
+      expect(project.lastWorkflow).toBe('rdf')
+      expect(project.resumeWorkflow).toBe('rdf')
+      expect(localStorage.getItem('flyover.lastWorkflow')).toBe('rdf')
+
+      // Another tab of the same browser, later.
+      project.stopStatusChecks()
+      setActivePinia(createPinia())
+      sessionStorage.clear()
+      expect(useProjectStore().resumeWorkflow).toBe('rdf')
+    })
+
+    it('comes with the project this browser remembers for that workflow', async () => {
+      localStorage.setItem('flyover.lastWorkflow', 'rdf')
+      holdProject('t1')
+      serveChosen(details('t1'))
+      const project = useProjectStore()
+      await project.init()
+
+      expect(project.resumeWorkflow).toBe('rdf')
+      expect(project.resumeProject).toMatchObject({ name: 'AYA mapping', token: 't1' })
+      // A tab on the home page sends the server nothing.
+      expect(api.put).not.toHaveBeenCalled()
+      expect(api.delete).not.toHaveBeenCalled()
+    })
+
+    it('comes without a project that is for another workflow', async () => {
+      localStorage.setItem('flyover.lastWorkflow', 'rdf')
+      const project = useProjectStore()
+      await project.init()
+      project.project = details('t1', { targetStandard: 'omop' })
+
+      expect(project.resumeWorkflow).toBe('rdf')
+      expect(project.resumeProject).toBe(null)
+    })
+
+    it("is the remembered project's workflow in a browser that kept no last one", async () => {
+      holdProject('t1')
+      serve({ project: details('t1') })
+      const project = useProjectStore()
+      await project.init()
+
+      expect(project.lastWorkflow).toBe(null)
+      expect(project.resumeWorkflow).toBe('rdf')
+      expect(project.resumeProject).toMatchObject({ token: 't1' })
+    })
+
+    it("is the workflow the server's choice is for in a browser that knows nothing", async () => {
+      serveChosen(null, 'rdf')
+      const project = useProjectStore()
+      await project.init()
+
+      expect(project.route).toBe('standard')
+      expect(project.serverWorkflow).toBe('rdf')
+      expect(project.resumeWorkflow).toBe('rdf')
+      expect(project.resumeProject).toBe(null)
+    })
+
+    it('follows the workflow the server answers a choice with', async () => {
+      const project = useProjectStore()
+      await project.init()
+      expect(project.serverWorkflow).toBe(null)
+
+      await project.continueWithoutProject({ workflow: 'rdf' })
+
+      expect(project.serverWorkflow).toBe('rdf')
+      expect(project.lastWorkflow).toBe('rdf')
+    })
+
+    it('is read again when another tab changed things', async () => {
+      const project = useProjectStore()
+      await project.init()
+      // The other tab entered RDF.
+      localStorage.setItem('flyover.lastWorkflow', 'rdf')
+
+      await FakeChannel.all[0].onmessage({ data: { type: 'project-changed' } })
+
+      expect(project.lastWorkflow).toBe('rdf')
+      expect(project.workflow).toBe(null)
+    })
+
+    it('does without storage that is blocked', async () => {
+      const blocked = () => {
+        throw new Error('blocked')
+      }
+      vi.stubGlobal('localStorage', { getItem: blocked, setItem: blocked })
+      const project = useProjectStore()
+
+      project.enterWorkflow('rdf')
+
+      // Known for as long as the page lives; the next visit starts without.
+      expect(project.lastWorkflow).toBe('rdf')
+      expect(project.resumeWorkflow).toBe('rdf')
+      setActivePinia(createPinia())
+      expect(useProjectStore().lastWorkflow).toBe(null)
     })
   })
 

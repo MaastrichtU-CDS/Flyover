@@ -32,6 +32,7 @@ describe('HomeView', () => {
   beforeEach(() => {
     setActivePinia(createPinia())
     sessionStorage.clear()
+    localStorage.clear()
     router.push.mockClear()
   })
 
@@ -155,6 +156,88 @@ describe('HomeView', () => {
     expect(wrapper.find('#rdf-card .workflow-badge').exists()).toBe(false)
     expect(wrapper.find('#omop-card .workflow-badge').text()).toBe('Under development')
     expect(wrapper.find('#csv-card .workflow-badge').text()).toBe('Under development')
+  })
+
+  describe('the workflow last used', () => {
+    const AYA = { name: 'AYA mapping', version: '1.0.0', targetStandard: 'rdf' }
+
+    it('is not marked on a first visit', () => {
+      const wrapper = mountHome()
+
+      expect(wrapper.find('.workflow-last-used').exists()).toBe(false)
+      expect(wrapper.find('.workflow-card.is-last-used').exists()).toBe(false)
+    })
+
+    it('gets a mark behind its tile, with the project this browser remembers', async () => {
+      const project = useProjectStore()
+      project.enterWorkflow('rdf')
+      project.exitWorkflow()
+      project.project = AYA
+      const wrapper = mountHome()
+
+      const mark = wrapper.find('#rdf-last-used')
+      expect(mark.text().replace(/\s+/g, ' ')).toBe('Last used · AYA mapping · v1.0.0')
+      // Part of the tile, before the rest of it: it moves with the tile, and
+      // is read out with it.
+      expect(wrapper.find('#rdf-card').element.firstElementChild).toBe(mark.element)
+      expect(wrapper.findAll('.workflow-last-used')).toHaveLength(1)
+      // Only that tile is drawn over a mark.
+      expect(wrapper.findAll('.workflow-card.is-last-used').map((tile) => tile.element.id)).toEqual([
+        'rdf-card',
+      ])
+    })
+
+    it('says only that it was used when the browser remembers no project', () => {
+      const project = useProjectStore()
+      project.enterWorkflow('rdf')
+      project.exitWorkflow()
+      const wrapper = mountHome()
+
+      expect(wrapper.find('#rdf-last-used').text()).toBe('Last used')
+    })
+
+    it('is kept by the browser, for the next visit', () => {
+      useProjectStore().enterWorkflow('rdf')
+      // Another tab, another day: a new store, the same browser.
+      setActivePinia(createPinia())
+      sessionStorage.clear()
+      const wrapper = mountHome()
+
+      expect(wrapper.find('#rdf-last-used').exists()).toBe(true)
+      expect(useProjectStore().workflow).toBe(null)
+    })
+
+    it('is the one a remembered project is for, in a browser that kept no last one', () => {
+      useProjectStore().project = AYA
+      const wrapper = mountHome()
+
+      expect(wrapper.find('#rdf-last-used').text().replace(/\s+/g, ' ')).toBe(
+        'Last used · AYA mapping · v1.0.0'
+      )
+    })
+
+    it('still asks for the project when its tile is chosen', async () => {
+      const project = useProjectStore()
+      project.enterWorkflow('rdf')
+      project.exitWorkflow()
+      project.project = AYA
+      const wrapper = mountHome()
+
+      await wrapper.find('#rdf-card').trigger('click')
+
+      expect(project.picker).toEqual({ open: true, mode: 'enter', workflow: 'rdf', target: '/rdf' })
+    })
+
+    it('opens the workflow from its mark as from the rest of its tile', async () => {
+      const project = useProjectStore()
+      project.enterWorkflow('rdf')
+      project.exitWorkflow()
+      const wrapper = mountHome()
+
+      await wrapper.find('#rdf-last-used').trigger('click')
+
+      expect(project.picker).toEqual({ open: true, mode: 'enter', workflow: 'rdf', target: '/rdf' })
+    })
   })
 
   it('asks for the project here first, from the RDF tile and the start button', async () => {

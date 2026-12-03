@@ -6,6 +6,8 @@ import HoverTip from '@/components/HoverTip.vue'
 import StoreDatasetsMenu from '@/components/StoreDatasetsMenu.vue'
 import SuggestionCoachmark from '@/components/SuggestionCoachmark.vue'
 import { useCyclingDots } from '@/composables/useCyclingDots'
+import { useWorkflowEntry } from '@/composables/useWorkflowEntry'
+import { projectName, projectVersion } from '@/lib/project'
 import { workflowById } from '@/lib/workflows'
 import { useProjectStore } from '@/stores/project'
 import { useStoreDatasetsStore } from '@/stores/storeDatasets'
@@ -18,14 +20,30 @@ import { useWorkflowsStore } from '@/stores/workflows'
 // the tab is visible (every two seconds while it starts; see the project
 // store), and on a click. Until someone chooses a project, or the
 // workflow's standard flow, Flyover starts no store and the strip says it
-// is waiting. On the home page no workflow is chosen, so the strip names
-// neither store nor project; inside a workflow it offers to exit it, back to
-// the home page.
+// is waiting. Inside a workflow it offers to exit it, back to the home page.
+//
+// On the home page the tab is in no workflow, but what a user left is still
+// loaded, and the strip says so: the store the server works on and where it
+// stands, the project this browser remembers, and the way back into the
+// workflow they are for. Only with nothing to go on with does it ask to
+// choose a workflow.
 
 const projectStore = useProjectStore()
 const route = useRoute()
 const router = useRouter()
-const { store, storeStatus, project, name, version, picker } = storeToRefs(projectStore)
+const {
+  ready,
+  store,
+  storeStatus,
+  project,
+  name,
+  version,
+  picker,
+  route: chosen,
+  serverWorkflow,
+  resumeWorkflow,
+  resumeProject,
+} = storeToRefs(projectStore)
 // While the datasets panel is open, the store's tooltip stays away from it.
 const { open: datasetsOpen } = storeToRefs(useStoreDatasetsStore())
 
@@ -54,7 +72,11 @@ const workflows = useWorkflowsStore()
 const { exitNotice } = storeToRefs(workflows)
 const pageWorkflow = computed(() => workflowById(route.meta?.workflow))
 const workflowName = computed(() => pageWorkflow.value?.label || '')
-const storeLabel = computed(() => pageWorkflow.value?.storeLabel || 'Store')
+// On the home page, the store is the one of the workflow the server's
+// choice is for.
+const storeLabel = computed(
+  () => (pageWorkflow.value || workflowById(serverWorkflow.value))?.storeLabel || 'Store'
+)
 watch(
   () => route.path,
   (path) => {
@@ -66,6 +88,34 @@ watch(
 // The work uses no database (none does yet: a later workflow may keep
 // everything in memory).
 const noDatabase = computed(() => storeStatus.value.state === 'none')
+
+// On the home page: whether the server works on a store, because someone
+// chose a project or a workflow's standard flow, so there is one to name.
+const homeStore = computed(
+  () =>
+    !inWorkflow.value &&
+    Boolean(chosen.value && store.value) &&
+    !['waiting', 'none'].includes(storeStatus.value.state)
+)
+// The workflow to go on with from the home page, when it is one that is
+// built, and the remembered project that is its own.
+const { enter } = useWorkflowEntry()
+const resume = computed(() => {
+  const found = workflowById(resumeWorkflow.value)
+  return found?.available ? found : null
+})
+const resumeLabel = computed(() =>
+  resumeProject.value
+    ? [projectName(resumeProject.value), projectVersion(resumeProject.value)]
+        .filter(Boolean)
+        .join(' · ')
+    : ''
+)
+const resumeTip = computed(() =>
+  resumeProject.value
+    ? `The project this browser remembers. Continue in ${resume.value?.label} to go on with it, or to choose another.`
+    : `This browser remembers no project. Continue in ${resume.value?.label} to go on without one, or to choose one.`
+)
 
 const dotClass = computed(() => [
   `is-${storeStatus.value.state}`,
@@ -134,7 +184,7 @@ const projectTip = computed(() => {
     <!-- The page content's container, so the strip lines up with it. -->
     <div class="container container-flyover statusbar-inner">
       <span
-        v-if="!inWorkflow"
+        v-if="!inWorkflow && !homeStore"
         id="statusbar-home"
         class="statusbar-item"
       >
@@ -143,11 +193,14 @@ const projectTip = computed(() => {
           aria-hidden="true"
         />
         Home
-        <span aria-hidden="true">·</span>
-        <span class="statusbar-muted">Choose a workflow to begin</span>
+        <!-- Nothing to go on with (and the server has answered). -->
+        <template v-if="ready && !resume">
+          <span aria-hidden="true">·</span>
+          <span class="statusbar-muted">Choose a workflow to begin</span>
+        </template>
       </span>
       <span
-        v-else-if="waiting"
+        v-else-if="inWorkflow && waiting"
         id="statusbar-store"
         class="statusbar-item statusbar-waiting"
       >
@@ -165,7 +218,7 @@ const projectTip = computed(() => {
         </HoverTip>
       </span>
       <span
-        v-else-if="noDatabase"
+        v-else-if="inWorkflow && noDatabase"
         id="statusbar-store"
         class="statusbar-item"
       >
@@ -175,18 +228,35 @@ const projectTip = computed(() => {
         />
         No database in use
       </span>
+      <!-- The store in use: inside a workflow, and on the home page once
+           someone chose what to work on. -->
       <span
         v-else
         id="statusbar-store"
         class="statusbar-item"
       >
+        <template v-if="!inWorkflow">
+          <span
+            id="statusbar-home"
+            class="statusbar-item"
+          >
+            <i
+              class="fas fa-home"
+              aria-hidden="true"
+            />
+            Home
+          </span>
+          <span aria-hidden="true">·</span>
+        </template>
         <HoverTip
           :text="datasetsOpen ? '' : storeTip"
           placement="below"
           align="start"
           wrap
         >
-          <StoreDatasetsMenu>
+          <!-- The datasets, and their deletes, are the workflow's: on the
+               home page the store is only named. -->
+          <StoreDatasetsMenu v-if="inWorkflow">
             <i
               class="fas fa-database"
               aria-hidden="true"
@@ -195,6 +265,16 @@ const projectTip = computed(() => {
               · <strong>{{ store.repository }}</strong>
             </template>
           </StoreDatasetsMenu>
+          <span
+            v-else
+            id="statusbar-home-store"
+          >
+            <i
+              class="fas fa-database"
+              aria-hidden="true"
+            />
+            {{ storeLabel }} · <strong>{{ store.repository }}</strong>
+          </span>
         </HoverTip>
         <span aria-hidden="true">·</span>
         <HoverTip
@@ -224,7 +304,8 @@ const projectTip = computed(() => {
             >{{ '.'.repeat(dots) }}</span></span>
           </button>
         </HoverTip>
-        <template v-if="stopped">
+        <!-- Entering the workflow starts its store; the home page starts none. -->
+        <template v-if="stopped && inWorkflow">
           <span aria-hidden="true">·</span>
           <button
             id="statusbar-start"
@@ -236,6 +317,39 @@ const projectTip = computed(() => {
             Start
           </button>
         </template>
+      </span>
+      <!-- On the home page: what this browser remembers, and the way back. -->
+      <span
+        v-if="!inWorkflow && resume"
+        id="statusbar-resume"
+        class="statusbar-item"
+      >
+        <HoverTip
+          :text="resumeTip"
+          placement="below"
+          align="end"
+          wrap
+        >
+          <i
+            class="fas fa-folder-open"
+            aria-hidden="true"
+          />
+          <template v-if="resumeProject">
+            Project: <strong>{{ resumeLabel }}</strong>
+          </template>
+          <template v-else>
+            No project
+          </template>
+        </HoverTip>
+        <span aria-hidden="true">·</span>
+        <button
+          id="statusbar-continue"
+          type="button"
+          class="statusbar-link"
+          @click="enter(resume)"
+        >
+          Continue in {{ resume.label }}
+        </button>
       </span>
       <span
         v-if="inWorkflow"

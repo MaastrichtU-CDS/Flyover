@@ -413,27 +413,165 @@ describe('ProjectStatusBar', () => {
   })
 
   describe('on the home page', () => {
+    // The tab is in no workflow there, but what a user left is still loaded:
+    // the strip says so, and leads back to it.
+    const AYA_STORE = {
+      kind: 'rdf-store',
+      repository: 'aya',
+      url: 'http://rdf-store:7200/repositories/aya',
+      source: 'project',
+      note: '',
+    }
+    const AYA = { name: 'AYA mapping', version: '1.0.0', targetStandard: 'rdf' }
+    // As after "Exit RDF" with a project open and its store kept running.
+    const LEFT_A_PROJECT = {
+      project: AYA,
+      store: AYA_STORE,
+      route: 'project',
+      serverWorkflow: 'rdf',
+      lastWorkflow: 'rdf',
+    }
+
+    function mountHome(state = {}) {
+      return mountBar({ ready: true, ...state })
+    }
+
     beforeEach(() => {
       route.path = '/'
       route.meta = {}
     })
 
-    it('names neither store nor project, and asks for a workflow', () => {
-      const { wrapper } = mountBar({ project: { name: 'AYA mapping' } })
+    it('asks for a workflow when nothing was used yet', () => {
+      const { wrapper } = mountHome()
 
       expect(reads(wrapper)).toBe('Home · Choose a workflow to begin')
       expect(wrapper.find('#statusbar-home').exists()).toBe(true)
       expect(wrapper.find('#statusbar-store').exists()).toBe(false)
+      expect(wrapper.find('#statusbar-resume').exists()).toBe(false)
       expect(wrapper.find('#statusbar-project').exists()).toBe(false)
       expect(wrapper.find('#statusbar-exit').exists()).toBe(false)
     })
 
     it('does not wait for a store, whatever the server says', () => {
-      const { wrapper } = mountBar({
+      const { wrapper } = mountHome({
         storeStatus: { state: 'waiting', reason: '', checking: false },
       })
 
       expect(reads(wrapper)).toBe('Home · Choose a workflow to begin')
+    })
+
+    it('says nothing yet while the server has not answered', () => {
+      const { wrapper } = mountBar({ ready: false })
+
+      expect(reads(wrapper)).toBe('Home')
+    })
+
+    it('says which store and project are still loaded, and leads back to their workflow', async () => {
+      const { wrapper } = mountHome(LEFT_A_PROJECT)
+
+      expect(reads(wrapper.find('#statusbar-store'))).toBe(
+        'Home · RDF store · aya · Connection to the store: Connected'
+      )
+      expect(wrapper.find('#statusbar-home').text()).toBe('Home')
+      expect(wrapper.find('#statusbar-store .statusbar-dot').classes()).toContain('is-reachable')
+      expect(reads(wrapper.find('#statusbar-resume'))).toBe(
+        'Project: AYA mapping · v1.0.0 · Continue in RDF'
+      )
+      expect(wrapper.text()).not.toContain('Choose a workflow to begin')
+      expect(await tipOf(wrapper.find('#statusbar-store'))).toBe(
+        "http://rdf-store:7200/repositories/aya\nNamed by the open project's map."
+      )
+      expect(await tipOf(wrapper.find('#statusbar-resume'))).toBe(
+        'The project this browser remembers. Continue in RDF to go on with it, or to choose another.'
+      )
+    })
+
+    it("leaves the workflow's own controls to the workflow", () => {
+      const { wrapper } = mountHome({
+        ...LEFT_A_PROJECT,
+        storeStatus: { state: 'stopped', reason: 'Someone stopped the store.', checking: false },
+      })
+
+      // The store is named, with where it stands; its datasets and its
+      // start are the workflow's.
+      expect(wrapper.find('#statusbar-connection').text()).toMatch(/Stopped$/)
+      expect(wrapper.find('#statusbar-start').exists()).toBe(false)
+      expect(wrapper.find('#statusbar-store-button').exists()).toBe(false)
+      expect(wrapper.find('#statusbar-switch').exists()).toBe(false)
+      expect(wrapper.find('#statusbar-exit').exists()).toBe(false)
+      expect(wrapper.find('#statusbar-project').exists()).toBe(false)
+    })
+
+    it('goes back into the workflow through the pop-up, as its tile does', async () => {
+      const { wrapper, project } = mountHome(LEFT_A_PROJECT)
+
+      await wrapper.find('#statusbar-continue').trigger('click')
+
+      expect(project.picker).toEqual({
+        open: true,
+        mode: 'enter',
+        workflow: 'rdf',
+        target: '/rdf',
+      })
+      expect(router.push).not.toHaveBeenCalled()
+    })
+
+    it('says a workflow was left without a project', async () => {
+      const { wrapper } = mountHome({
+        route: 'standard',
+        serverWorkflow: 'rdf',
+        lastWorkflow: 'rdf',
+      })
+
+      expect(reads(wrapper.find('#statusbar-store'))).toBe(
+        'Home · RDF store · userRepo · Connection to the store: Connected'
+      )
+      expect(reads(wrapper.find('#statusbar-resume'))).toBe('No project · Continue in RDF')
+      expect(await tipOf(wrapper.find('#statusbar-resume'))).toBe(
+        'This browser remembers no project. Continue in RDF to go on without one, or to choose one.'
+      )
+    })
+
+    it('names the remembered project when the server no longer works on a store', () => {
+      // A server that restarted without its state: nobody has chosen yet.
+      const { wrapper } = mountHome({
+        project: AYA,
+        lastWorkflow: 'rdf',
+        storeStatus: { state: 'waiting', reason: '', checking: false },
+      })
+
+      expect(reads(wrapper)).toBe('Home Project: AYA mapping · v1.0.0 · Continue in RDF')
+      expect(wrapper.find('#statusbar-store').exists()).toBe(false)
+    })
+
+    it('leads back to the workflow of a project remembered from before the browser kept the last one', () => {
+      const { wrapper } = mountHome({ project: AYA })
+
+      expect(reads(wrapper.find('#statusbar-resume'))).toBe(
+        'Project: AYA mapping · v1.0.0 · Continue in RDF'
+      )
+    })
+
+    it("leads back to the workflow the server's choice is for, in a browser that knows nothing", () => {
+      const { wrapper } = mountHome({ route: 'standard', serverWorkflow: 'rdf' })
+
+      expect(reads(wrapper.find('#statusbar-resume'))).toBe('No project · Continue in RDF')
+    })
+
+    it('offers no project that is for another workflow than the one to go on with', () => {
+      const { wrapper } = mountHome({
+        project: { ...AYA, targetStandard: 'omop' },
+        lastWorkflow: 'rdf',
+      })
+
+      expect(reads(wrapper.find('#statusbar-resume'))).toBe('No project · Continue in RDF')
+    })
+
+    it('leads nowhere when the last workflow is not one that is built', () => {
+      const { wrapper } = mountHome({ lastWorkflow: 'omop' })
+
+      expect(reads(wrapper)).toBe('Home · Choose a workflow to begin')
+      expect(wrapper.find('#statusbar-resume').exists()).toBe(false)
     })
   })
 })

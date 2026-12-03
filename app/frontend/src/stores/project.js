@@ -33,6 +33,11 @@ import { useSuggestionsStore } from '@/stores/suggestions'
 // a tab inside a workflow keeps its project, or the workflow's standard
 // flow, going on a server that lost it (a restart) or that works in another
 // workflow.
+//
+// Back on the home page a tab is in no workflow, but what it left is still
+// there: the project this browser remembers, and the store the server works
+// on. The browser keeps which workflow it was last in (localStorage), so the
+// home page can say so and lead back to it (`resumeWorkflow`).
 
 const MAP_KEY = 'semantic_map'
 const PROJECT_KEY = 'project'
@@ -44,6 +49,7 @@ const STORE_ROWS = [
   'descriptive_info_details',
 ]
 const WORKFLOW = 'flyover.workflow'
+const LAST_WORKFLOW = 'flyover.lastWorkflow'
 const NOTICE = 'flyover.project.notice'
 const CHANNEL = 'flyover-project'
 // How often the status bar asks whether the store answers while the tab is
@@ -82,6 +88,22 @@ function setTabSetting(key, value) {
   }
 }
 
+function browserSetting(key) {
+  try {
+    return globalThis.localStorage?.getItem(key) ?? null
+  } catch {
+    return null
+  }
+}
+
+function setBrowserSetting(key, value) {
+  try {
+    globalThis.localStorage?.setItem(key, value)
+  } catch {
+    // Storage may be blocked; the home page then knows less of the last visit.
+  }
+}
+
 async function readRow(key) {
   try {
     return await db.getData('metadata', key)
@@ -108,6 +130,8 @@ export const useProjectStore = defineStore('project', () => {
   // What a user chose on the server: 'project', 'standard' (the workflow's
   // standard flow, without a project) or null while nobody has chosen.
   const route = ref(null)
+  // The workflow that choice is for, as the server keeps it.
+  const serverWorkflow = ref(null)
   // The store's last answer (state: unknown until the first one, then
   // waiting | starting | stopped | reachable | unreachable | none) and
   // whether a check is under way.
@@ -124,6 +148,8 @@ export const useProjectStore = defineStore('project', () => {
   const picker = ref({ open: false, mode: 'enter', workflow: null, target: null })
   // The workflow this tab is in ('rdf'), or null on the home page.
   const workflow = ref(tabSetting(WORKFLOW))
+  // The workflow this browser was last in, in any tab and on any visit.
+  const lastWorkflow = ref(browserSetting(LAST_WORKFLOW))
   // The question an upload in a step raises, while it waits for the user:
   // { kind, check, fileName, edited } (see planUpload).
   const uploadQuestion = shallowRef(null)
@@ -140,11 +166,28 @@ export const useProjectStore = defineStore('project', () => {
   const name = computed(() => (project.value ? projectName(project.value) : ''))
   const version = computed(() => (project.value ? projectVersion(project.value) : ''))
 
+  // The workflow a user on the home page left work in, to go on with: the
+  // one this browser was last in; else the one its remembered project is
+  // for (a browser from before it kept the last one); else the one the
+  // server's choice is for. Null when there is nothing to go on with.
+  const resumeWorkflow = computed(
+    () =>
+      lastWorkflow.value ||
+      (project.value ? targetStandard(project.value) : null) ||
+      (route.value ? serverWorkflow.value : null) ||
+      null
+  )
+  // The remembered project, when it is that workflow's.
+  const resumeProject = computed(() =>
+    belongsTo(project.value, resumeWorkflow.value) ? project.value : null
+  )
+
   function applyServer(answer) {
     if (!answer) return
     store.value = answer.store ?? store.value
     configuredStore.value = answer.configuredStore ?? configuredStore.value
     if ('route' in answer) route.value = answer.route ?? null
+    if ('workflow' in answer) serverWorkflow.value = answer.workflow ?? null
     serverToken = answer.project?.token ?? null
   }
 
@@ -266,6 +309,8 @@ export const useProjectStore = defineStore('project', () => {
       }
     }
     project.value = mine
+    // Another tab may have entered a workflow since.
+    lastWorkflow.value = browserSetting(LAST_WORKFLOW)
     applyServer(server)
   }
 
@@ -685,6 +730,8 @@ export const useProjectStore = defineStore('project', () => {
   function enterWorkflow(id) {
     workflow.value = id
     setTabSetting(WORKFLOW, id)
+    lastWorkflow.value = id
+    setBrowserSetting(LAST_WORKFLOW, id)
   }
 
   // Leave the workflow for the home page. The store keeps running, and the
@@ -710,10 +757,14 @@ export const useProjectStore = defineStore('project', () => {
     store,
     configuredStore,
     route,
+    serverWorkflow,
     storeStatus,
     storeManaged,
     picker,
     workflow,
+    lastWorkflow,
+    resumeWorkflow,
+    resumeProject,
     uploadQuestion,
     name,
     version,
