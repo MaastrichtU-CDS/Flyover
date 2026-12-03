@@ -112,7 +112,6 @@ class TestAHostThatIsNotAllowed:
             "https://user@evil.test:443@github.com.evil.test/",
             "https://gist.github.com/o/abc/raw/map.jsonld",
             "http://rdf-store:7200/rest/repositories",
-            "http://store-launcher:7290/modules/rdf-store",
             "http://169.254.169.254/latest/meta-data/",
             "http://127.0.0.1:5000/api/v1/project",
             "http://[::1]/",

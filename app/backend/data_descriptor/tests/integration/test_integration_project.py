@@ -9,8 +9,6 @@ request that went to the wrong store shows.
 """
 
 import copy
-import json
-from datetime import datetime, timezone
 from io import BytesIO
 from urllib.parse import quote
 
@@ -18,7 +16,8 @@ import pytest
 import requests
 import responses
 
-from services.store_lifecycle import STORE_MISSING, STORE_STOPPED
+from services.rdf_store_service import STORE_NOT_REACHED
+from services.store_status import START_THE_STORE
 from tests.integration.support import (
     _MAPPING,
     CSV_BYTES,
@@ -60,7 +59,7 @@ def local_store() -> FakeRdfStore:
 
 @pytest.fixture
 def web():
-    """The faked network the stores (and a launcher) answer on."""
+    """The faked network the stores answer on."""
     with responses.RequestsMock(assert_all_requests_are_fired=False) as mock:
         yield mock
 
@@ -339,7 +338,6 @@ class TestTheStoreStatus:
             "state": "unreachable",
             "reachable": False,
             "reason": "Currently, the store cannot be reached by Flyover.",
-            "managed": False,
             "store": body["store"],
         }
         assert body["store"]["url"] == project_store.repository_url
@@ -529,168 +527,87 @@ class TestWhereAMapMayBeReadFrom:
 
 
 # ---------------------------------------------------------------------------
-# Starting the local store once a user chooses it
+# A store that is not running: Flyover starts none, and says who does
 # ---------------------------------------------------------------------------
 
-LAUNCHER = "http://store-launcher.test:7290"
-
-
-class FakeLauncher:
-    """The stack's store launcher: starting the module starts the container
-    of the configured store, which then takes a while to answer."""
-
-    def __init__(self, state="stopped"):
-        self.state = state
-        self.started_at = None
-        self.never_started = True
-        self.starts = 0
-        self.stops = 0
-
-    def install(self, web):
-        module = f"{LAUNCHER}/modules/rdf-store"
-        web.add_callback(responses.GET, module, callback=self._report)
-        web.add_callback(responses.POST, f"{module}/start", callback=self._start)
-        web.add_callback(responses.POST, f"{module}/stop", callback=self._stop)
-
-    def _report(self, request):
-        body = {
-            "module": "rdf-store",
-            "state": self.state,
-            "startedAt": self.started_at,
-            "neverStarted": self.never_started and self.state != "missing",
-        }
-        return 200, {}, json.dumps(body)
-
-    def _start(self, request):
-        self.starts += 1
-        if self.state != "missing":
-            self.state = "running"
-            self.started_at = datetime.now(timezone.utc).isoformat()
-            self.never_started = False
-        return self._report(request)
-
-    def _stop(self, request):
-        self.stops += 1
-        if self.state != "missing":
-            self.state, self.started_at = "stopped", None
-        return self._report(request)
-
 
 @pytest.fixture
-def launcher(web):
-    fake = FakeLauncher()
-    fake.install(web)
-    return fake
-
-
-@pytest.fixture
-def launching_client(tmp_path, rdf_store, launcher):
-    """The app of a stack that runs a store launcher, before anyone chose."""
-    rdf_store.outage = requests.ConnectionError("not started")
-    return build_app(tmp_path, rdf_store, store_launcher_url=LAUNCHER).test_client()
+def beside_a_silent_store(tmp_path, rdf_store, local_store):
+    """The app beside a configured store whose server does not run, before
+    anyone chose."""
+    for store in (rdf_store, local_store):
+        store.outage = requests.ConnectionError("not running")
+    return build_app(tmp_path, rdf_store).test_client()
 
 
 def _state(client):
     return client.get("/api/v1/project/store-status").get_json()
 
 
-class TestStartingTheLocalStore:
-    def test_nothing_starts_before_someone_chooses(self, launching_client, launcher):
-        assert _state(launching_client)["state"] == "waiting"
-        launching_client.get("/api/v1/project")
-        assert launcher.starts == 0
-
-    def test_the_standard_rdf_flow_starts_the_store_which_starts_until_it_answers(
-        self, launching_client, launcher, rdf_store
+class TestAStoreThatIsNotRunning:
+    def test_before_someone_chooses_flyover_waits_and_asks_no_store(
+        self, beside_a_silent_store, rdf_store
     ):
-        launching_client.delete("/api/v1/project")
+        beside_a_silent_store.get("/api/v1/project")
 
-        assert launcher.starts == 1
-        assert _state(launching_client) == {
-            "state": "starting",
+        assert _state(beside_a_silent_store)["state"] == "waiting"
+        assert not rdf_store.calls
+
+    def test_the_standard_rdf_flow_says_how_to_start_it_and_finds_it_once_it_runs(
+        self, beside_a_silent_store, rdf_store
+    ):
+        beside_a_silent_store.delete("/api/v1/project")
+
+        state = _state(beside_a_silent_store)
+        assert state == {
+            "state": "unreachable",
             "reachable": False,
-            "reason": "",
-            "managed": True,
-            "store": _state(launching_client)["store"],
+            "reason": f"{STORE_NOT_REACHED} {START_THE_STORE}",
+            "store": state["store"],
         }
 
+        # Someone starts it (./flyover.sh start): the next check finds it.
         rdf_store.outage = None
-        assert _state(launching_client)["state"] == "reachable"
+        assert _state(beside_a_silent_store) == {
+            "state": "reachable",
+            "reachable": True,
+            "reason": "",
+            "store": state["store"],
+        }
 
-    def test_a_project_on_the_local_server_starts_the_store(
-        self, launching_client, launcher
+    def test_a_project_on_the_configured_server_says_so_too(
+        self, beside_a_silent_store
     ):
-        _open(launching_client, endpoint="http://localhost:7200/repositories/localRepo")
+        _open(
+            beside_a_silent_store,
+            endpoint="http://localhost:7200/repositories/localRepo",
+        )
 
-        assert launcher.starts == 1
+        state = _state(beside_a_silent_store)
 
-    def test_a_project_on_another_server_starts_nothing(
-        self, launching_client, launcher
+        assert state["store"]["repository"] == "localRepo"
+        assert state["reason"] == f"{STORE_NOT_REACHED} {START_THE_STORE}"
+
+    def test_a_project_on_another_server_needs_no_store_beside_flyover(
+        self, beside_a_silent_store
     ):
-        _open(launching_client)
+        _open(beside_a_silent_store)
 
-        assert launcher.starts == 0
-        assert _state(launching_client)["state"] == "reachable"
+        assert _state(beside_a_silent_store)["state"] == "reachable"
 
-    def test_a_store_without_its_container_says_how_to_create_it(
-        self, launching_client, launcher
+    def test_another_servers_store_that_does_not_answer_is_not_ours_to_start(
+        self, beside_a_silent_store, project_store
     ):
-        launcher.state = "missing"
+        _open(beside_a_silent_store)
+        project_store.outage = requests.ConnectionError("down")
 
-        launching_client.delete("/api/v1/project")
+        state = _state(beside_a_silent_store)
 
-        assert _state(launching_client)["state"] == "unreachable"
-        assert _state(launching_client)["reason"] == STORE_MISSING
+        assert state["state"] == "unreachable"
+        assert state["reason"] == STORE_NOT_REACHED
 
-    def test_a_store_created_after_the_choice_starts_at_the_next_check(
-        self, launching_client, launcher
-    ):
-        launcher.state = "missing"
-        launching_client.delete("/api/v1/project")
-        assert _state(launching_client)["reason"] == STORE_MISSING
+    def test_choosing_or_leaving_starts_and_stops_nothing(self, beside_a_silent_store):
+        beside_a_silent_store.delete("/api/v1/project")
 
-        # The user runs docker compose create: the container exists, never ran.
-        launcher.state = "stopped"
-        assert _state(launching_client)["state"] == "starting"
-        assert launcher.starts == 2
-
-    def test_a_store_someone_stopped_waits_until_a_user_starts_it(
-        self, launching_client, launcher, rdf_store
-    ):
-        launching_client.delete("/api/v1/project")
-        rdf_store.outage = None
-        assert _state(launching_client)["state"] == "reachable"
-
-        # Someone stops it: Flyover leaves it stopped.
-        rdf_store.outage = requests.ConnectionError("stopped")
-        launcher.state, launcher.started_at = "stopped", None
-        assert _state(launching_client)["state"] == "stopped"
-        assert _state(launching_client)["reason"] == STORE_STOPPED
-        assert launcher.starts == 1
-
-        started = launching_client.post("/api/v1/project/store-start").get_json()
-
-        assert launcher.starts == 2
-        assert started["state"] == "starting"
-
-    def test_a_store_a_user_stops_as_they_leave_stays_stopped_until_they_choose(
-        self, launching_client, launcher, rdf_store
-    ):
-        launching_client.delete("/api/v1/project")
-        rdf_store.outage = None
-        assert _state(launching_client)["managed"] is True
-
-        # The user leaves the workflow and asks to stop the store.
-        rdf_store.outage = requests.ConnectionError("stopped")
-        stopped = launching_client.post("/api/v1/project/store-stop").get_json()
-
-        assert launcher.stops == 1
-        assert stopped["state"] == "stopped"
-        assert stopped["reason"] == STORE_STOPPED
-        assert _state(launching_client)["state"] == "stopped"
-        assert launcher.starts == 1
-
-        # Entering the workflow again is a choice: the store starts.
-        launching_client.delete("/api/v1/project")
-        assert launcher.starts == 2
-        assert _state(launching_client)["state"] == "starting"
+        for path in ("/api/v1/project/store-start", "/api/v1/project/store-stop"):
+            assert beside_a_silent_store.post(path).status_code in (404, 405)

@@ -18,12 +18,7 @@ it is for (only RDF is built). Routes are the ``/api/v1/project`` surface:
 - ``POST /api/v1/project/check``: what opening a map would mean, changing
   nothing, so the browser can ask the user before it switches;
 - ``GET /api/v1/project/store-status``: where the store in use stands
-  (waiting for a choice, starting, stopped, reachable or not), for the
-  status bar;
-- ``POST /api/v1/project/store-start``: start the store in use at a user's
-  request (the status bar's Start, for a store someone stopped);
-- ``POST /api/v1/project/store-stop``: stop the store in use at a user's
-  request, as they leave the workflow;
+  (waiting for a choice, reachable or not), for the status bar;
 - ``POST /api/v1/project/fetch-map``: a map from a web address, fetched by
   the server, for the pop-up to check and open like an uploaded file; or,
   for a Zenodo record holding several, the maps to choose from.
@@ -34,7 +29,7 @@ import logging
 from flask import Blueprint, current_app, jsonify, request
 
 from services.project_service import MapFetchError, MapFileChoice, ProjectError
-from services.store_launcher import LauncherError
+from services.store_status import REACHABLE, store_status
 from utils.mapping_request import json_object_body
 
 logger = logging.getLogger(__name__)
@@ -42,7 +37,6 @@ logger = logging.getLogger(__name__)
 project_bp = Blueprint("project", __name__)
 
 NO_MAP = "No map was sent: the body needs a 'mapping' object."
-NOT_OUR_STORE = "Flyover does not run this store, so it leaves it as it is."
 
 
 def _context() -> dict:
@@ -51,11 +45,6 @@ def _context() -> dict:
 
 def _project_service():
     return _context()["project_service"]
-
-
-def _start_the_chosen_store() -> None:
-    """A user chose what to work on: start its store if Flyover may."""
-    _context()["store_lifecycle"].ensure_started(_context()["store_selection"].current)
 
 
 def _mapping_from_body():
@@ -100,7 +89,6 @@ def open_project():
             400,
         )
     logger.info("Opened project %r", described["project"]["name"])
-    _start_the_chosen_store()
     return jsonify(described)
 
 
@@ -108,12 +96,11 @@ def open_project():
 def close_project():
     """Work without a project, in the standard flow of the workflow the
     query names (``?workflow=rdf``; RDF when it names none): the configured
-    store, no project's map. Starts that store if Flyover may."""
+    store, no project's map."""
     try:
         described = _project_service().close(workflow=request.args.get("workflow"))
     except ProjectError as error:
         return jsonify({"error": error.message}), 400
-    _start_the_chosen_store()
     return jsonify(described)
 
 
@@ -132,65 +119,19 @@ def check_project_map():
 
 
 @project_bp.route("/api/v1/project/store-status", methods=["GET"])
-def store_status():
+def get_store_status():
     """Where the store the app works on stands, and if it does not answer, why.
 
     Answers ``{"state": "...", "reachable": bool, "reason": "...",
-    "managed": bool, "store": {...}}``, where ``managed`` says whether
-    Flyover may start and stop the store. The state is ``waiting`` (nobody
-    has chosen a project or a workflow's standard flow yet, so no store was
-    started), ``starting``, ``stopped`` (Flyover's to start, but someone
-    stopped it), ``reachable`` or ``unreachable`` (see
-    services/store_lifecycle.py; a later ``none`` will mean the work uses no
-    database). An unreachable store is an answer, not an error. A chosen
-    store whose container never ran is started.
+    "store": {...}}``. The state is ``waiting`` (nobody has chosen a project
+    or a workflow's standard flow yet, so Flyover does not know which store
+    the work is on, and asks none), ``reachable`` or ``unreachable`` (see
+    services/store_status.py; a later ``none`` will mean the work uses no
+    database). An unreachable store is an answer, not an error. Flyover
+    starts and stops no store: one that does not run is the installation's
+    to start, and the reason says so.
     """
-    return _store_status_answer()
-
-
-@project_bp.route("/api/v1/project/store-start", methods=["POST"])
-def start_store():
-    """Start the store the app works on, at a user's request.
-
-    For the status bar's Start: a store someone stopped stays stopped until
-    a user asks. Only a store Flyover may start is started (the local one,
-    where the stack runs a launcher). Answers as the store status does.
-    Before anyone has chosen what to work on, there is nothing to start.
-    """
-    if _project_service().route is None:
-        return (
-            jsonify({"error": "Choose a project, or continue without one, first."}),
-            409,
-        )
-    _start_the_chosen_store()
-    return _store_status_answer()
-
-
-@project_bp.route("/api/v1/project/store-stop", methods=["POST"])
-def stop_store():
-    """Stop the store the app works on, at a user's request.
-
-    For leaving the workflow, when the user chooses to stop the store rather
-    than keep it running; Flyover never stops one of its own accord. Only a
-    store Flyover runs (the local one, where the stack runs a launcher) can
-    be stopped: another is a 409, and a launcher that cannot stop it a 502,
-    with the reason. Answers as the store status does.
-    """
-    lifecycle = _context()["store_lifecycle"]
-    store = _context()["store_selection"].current
-    if not lifecycle.manages(store):
-        return jsonify({"error": NOT_OUR_STORE}), 409
-    try:
-        lifecycle.stop(store)
-    except LauncherError as error:
-        logger.warning("Flyover could not stop the store: %s", error.message)
-        return jsonify({"error": error.message}), 502
-    return _store_status_answer()
-
-
-def _store_status_answer():
     service = _project_service()
-    store = service.describe()["store"]
 
     def check():
         try:
@@ -199,16 +140,14 @@ def _store_status_answer():
             logger.warning("Checking the store failed", exc_info=True)
             return False, "Flyover could not check the store."
 
-    lifecycle = _context()["store_lifecycle"]
     current = _context()["store_selection"].current
-    state, reason = lifecycle.status(current, service.route is not None, check)
+    state, reason = store_status(current, service.route is not None, check)
     return jsonify(
         {
             "state": state,
-            "reachable": state == "reachable",
+            "reachable": state == REACHABLE,
             "reason": reason,
-            "managed": bool(lifecycle.manages(current)),
-            "store": store,
+            "store": service.describe()["store"],
         }
     )
 

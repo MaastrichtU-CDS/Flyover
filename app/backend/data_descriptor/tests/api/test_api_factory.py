@@ -70,33 +70,17 @@ class TestSettingsFromTheEnvironment:
         assert settings.rdf_store_url == "http://rdf-store:7200"
         assert settings.rdf_store_public_url == shown
 
-    @pytest.mark.parametrize(
-        "environ, launcher_url, module",
-        [
-            ({}, "", "rdf-store"),
-            (
-                {"FLYOVER_STORE_LAUNCHER_URL": " http://store-launcher:7290 "},
-                "http://store-launcher:7290",
-                "rdf-store",
-            ),
-            ({"FLYOVER_RDF_STORE_MODULE": "rdf-store-2"}, "", "rdf-store-2"),
-            ({"FLYOVER_RDF_STORE_MODULE": " "}, "", "rdf-store"),
-        ],
-    )
-    def test_the_store_launcher_is_read_and_absent_without_its_address(
-        self, environ, launcher_url, module
-    ):
-        for base in (
-            {},
-            {
-                "FLYOVER_RDF_STORE_URL": "http://rdf-store:7200",
-                "FLYOVER_REPOSITORY_NAME": "r",
-            },
-        ):
-            settings = AppSettings.from_env({**base, **environ})
+    def test_a_setting_left_from_when_flyover_started_stores_changes_nothing(self):
+        # Flyover starts and stops no store: an installation that still sets
+        # the launcher's address gets the same settings as one that does not.
+        base = {
+            "FLYOVER_RDF_STORE_URL": "http://rdf-store:7200",
+            "FLYOVER_REPOSITORY_NAME": "r",
+        }
 
-            assert settings.store_launcher_url == launcher_url
-            assert settings.rdf_store_module == module
+        assert AppSettings.from_env(
+            {**base, "FLYOVER_STORE_LAUNCHER_URL": "http://store-launcher:7290"}
+        ) == AppSettings.from_env(base)
 
     def test_outside_docker_the_public_address_is_read_too(self):
         settings = AppSettings.from_env(
@@ -644,4 +628,4 @@ class TestTheGunicornEntryPoint:
         assert built["compress"] is True
         assert "/api/v1/suggestions/status" in built["routes"]
         assert "/<path:subpath>" in built["routes"]
-        assert len(built["routes"]) == 54
+        assert len(built["routes"]) == 52

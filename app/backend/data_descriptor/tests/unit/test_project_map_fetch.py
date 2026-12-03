@@ -629,14 +629,14 @@ def test_being_sent_on_to_a_host_that_is_not_allowed_stops_there(web):
         ("http://[::1]:5000/api/v1/project", "this machine"),
         ("http://169.254.169.254/latest/meta-data/", "this machine"),
         ("http://10.0.0.5:7200/rest/repositories", "a private network"),
-        ("http://store-launcher:7290/modules/rdf-store", "a private network"),
+        ("http://rdf-store:7200/rest/repositories", "a private network"),
         ("file:///etc/passwd", "http:// or https://"),
         ("ftp://example.org/aya.jsonld", "http:// or https://"),
     ],
 )
 def test_being_sent_on_to_this_machine_or_network_stops_there(web, location, why):
     web.get(URL, **redirect(location))
-    allowed = sources(addresses={"store-launcher": "172.18.0.3"})
+    allowed = sources(addresses={"rdf-store": "172.18.0.3"})
 
     with pytest.raises(MapFetchError) as raised:
         fetch_map(URL, allowed)

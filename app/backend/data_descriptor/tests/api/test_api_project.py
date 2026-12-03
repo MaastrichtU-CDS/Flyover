@@ -12,16 +12,15 @@ import json
 import os
 import stat
 from dataclasses import replace
-from unittest.mock import ANY, create_autospec
 
 import pytest
 
 from app_factory import create_app
 from services import project_service
 from services.project_service import MapFetchError, MapFileChoice
-from services.store_launcher import LauncherError
-from services.store_lifecycle import StoreLifecycle
+from services.rdf_store_service import STORE_NOT_REACHED
 from services.store_selection import LOCALHOST_NOTE, PUBLIC_ADDRESS_NOTE
+from services.store_status import START_THE_STORE
 from tests.api.support import REPO, STORE_URL, build_api_app, valid_mapping
 
 PROJECT_STORE = "http://rdf-store.test:7200"  # what valid_mapping()'s endpoint names
@@ -69,16 +68,6 @@ def selection(app):
 @pytest.fixture
 def state_file(doubles):
     return doubles.settings.state_file
-
-
-@pytest.fixture
-def lifecycle():
-    """A store lifecycle that starts and stops nothing, for the routes to
-    call; it says the store is Flyover's to start and stop."""
-    double = create_autospec(StoreLifecycle, instance=True)
-    double.status.return_value = ("reachable", "")
-    double.manages.return_value = True
-    return double
 
 
 # ---------------------------------------------------------------------------
@@ -896,12 +885,10 @@ class TestTheStoreStatus:
         response = client.get("/api/v1/project/store-status")
 
         assert response.status_code == 200
-        # The test stack runs no launcher: the store is not Flyover's to stop.
         assert response.get_json() == {
             "state": "reachable",
             "reachable": True,
             "reason": "",
-            "managed": False,
             "store": CONFIGURED_STORE,
         }
         store.check_reachable.assert_called_once_with()
@@ -942,173 +929,40 @@ class TestTheStoreStatus:
             "state": "waiting",
             "reachable": False,
             "reason": "",
-            "managed": False,
             "store": CONFIGURED_STORE,
         }
         store.check_reachable.assert_not_called()
 
-    def test_the_stores_lifecycle_says_where_it_stands(self, make_app, lifecycle):
-        lifecycle.status.return_value = ("starting", "")
-        client = make_app(store_lifecycle=lifecycle).test_client()
+    def test_a_configured_store_that_is_not_there_says_how_to_start_it(
+        self, client, store
+    ):
+        # Flyover starts no store: the reason has to say who does.
         client.delete("/api/v1/project")
-        selection = client.application.config["APP_CONTEXT"]["store_selection"]
+        store.check_reachable.return_value = (False, STORE_NOT_REACHED)
 
         body = client.get("/api/v1/project/store-status").get_json()
 
-        assert body["state"] == "starting"
-        assert body["reachable"] is False
-        lifecycle.status.assert_called_once_with(selection.configured, True, ANY)
+        assert body["state"] == "unreachable"
+        assert body["reason"] == f"{STORE_NOT_REACHED} {START_THE_STORE}"
 
-
-# ---------------------------------------------------------------------------
-# POST /api/v1/project/store-start
-# ---------------------------------------------------------------------------
-
-
-class TestStartingTheStoreOnRequest:
-    @pytest.mark.route("POST", "/api/v1/project/store-start", "success")
-    def test_a_user_starts_the_chosen_store_and_hears_where_it_stands(
-        self, make_app, lifecycle
+    def test_a_projects_store_on_another_server_is_not_this_installations_to_start(
+        self, client, store
     ):
-        client = make_app(store_lifecycle=lifecycle).test_client()
-        selection = client.application.config["APP_CONTEXT"]["store_selection"]
+        _put(client)
+        store.check_reachable.return_value = (False, STORE_NOT_REACHED)
+
+        body = client.get("/api/v1/project/store-status").get_json()
+
+        assert body["store"]["external"] is True
+        assert body["reason"] == STORE_NOT_REACHED
+
+    def test_choosing_starts_nothing_and_no_route_starts_or_stops_a_store(self, client):
         client.delete("/api/v1/project")
-        lifecycle.ensure_started.reset_mock()
-        lifecycle.status.return_value = ("starting", "")
-
-        response = client.post("/api/v1/project/store-start")
-
-        assert response.status_code == 200
-        assert response.get_json() == {
-            "state": "starting",
-            "reachable": False,
-            "reason": "",
-            "managed": True,
-            "store": CONFIGURED_STORE,
-        }
-        lifecycle.ensure_started.assert_called_once_with(selection.configured)
-
-    @pytest.mark.route("POST", "/api/v1/project/store-start", "failure")
-    def test_before_anyone_chooses_there_is_nothing_to_start(self, make_app, lifecycle):
-        client = make_app(store_lifecycle=lifecycle).test_client()
-
-        response = client.post("/api/v1/project/store-start")
-
-        assert response.status_code == 409
-        assert response.get_json() == {
-            "error": "Choose a project, or continue without one, first."
-        }
-        lifecycle.ensure_started.assert_not_called()
-
-    def test_another_site_cannot_start_the_store(self, make_app, lifecycle):
-        client = make_app(store_lifecycle=lifecycle).test_client()
-        client.delete("/api/v1/project")
-        lifecycle.ensure_started.reset_mock()
-
-        response = client.post(
-            "/api/v1/project/store-start", headers={"Origin": "https://evil.example"}
-        )
-
-        assert response.status_code == 403
-        lifecycle.ensure_started.assert_not_called()
-
-
-# ---------------------------------------------------------------------------
-# POST /api/v1/project/store-stop
-# ---------------------------------------------------------------------------
-
-
-class TestStoppingTheStoreOnRequest:
-    @pytest.mark.route("POST", "/api/v1/project/store-stop", "success")
-    def test_a_user_leaving_stops_flyovers_store_and_hears_where_it_stands(
-        self, make_app, lifecycle
-    ):
-        client = make_app(store_lifecycle=lifecycle).test_client()
-        selection = client.application.config["APP_CONTEXT"]["store_selection"]
-        client.delete("/api/v1/project")
-        lifecycle.status.return_value = ("stopped", "The RDF store is not running.")
-
-        response = client.post("/api/v1/project/store-stop")
-
-        assert response.status_code == 200
-        assert response.get_json() == {
-            "state": "stopped",
-            "reachable": False,
-            "reason": "The RDF store is not running.",
-            "managed": True,
-            "store": CONFIGURED_STORE,
-        }
-        lifecycle.stop.assert_called_once_with(selection.current)
-
-    @pytest.mark.route("POST", "/api/v1/project/store-stop", "failure")
-    def test_a_store_flyover_does_not_run_is_left_as_it_is(self, make_app, lifecycle):
-        lifecycle.manages.return_value = False
-        client = make_app(store_lifecycle=lifecycle).test_client()
-
-        response = client.post("/api/v1/project/store-stop")
-
-        assert response.status_code == 409
-        assert response.get_json() == {
-            "error": "Flyover does not run this store, so it leaves it as it is."
-        }
-        lifecycle.stop.assert_not_called()
-
-    def test_a_stop_the_launcher_refuses_says_why(self, make_app, lifecycle):
-        lifecycle.stop.side_effect = LauncherError("The store launcher refused: busy")
-        client = make_app(store_lifecycle=lifecycle).test_client()
-
-        response = client.post("/api/v1/project/store-stop")
-
-        assert response.status_code == 502
-        assert response.get_json() == {"error": "The store launcher refused: busy"}
-
-    def test_another_site_cannot_stop_the_store(self, make_app, lifecycle):
-        client = make_app(store_lifecycle=lifecycle).test_client()
-
-        response = client.post(
-            "/api/v1/project/store-stop", headers={"Origin": "https://evil.example"}
-        )
-
-        assert response.status_code == 403
-        lifecycle.stop.assert_not_called()
-
-
-# ---------------------------------------------------------------------------
-# Starting the store a user chooses
-# ---------------------------------------------------------------------------
-
-
-class TestStartingTheChosenStore:
-    def test_choosing_the_standard_rdf_flow_starts_the_configured_store(
-        self, make_app, lifecycle
-    ):
-        client = make_app(store_lifecycle=lifecycle).test_client()
-        selection = client.application.config["APP_CONTEXT"]["store_selection"]
-
-        client.delete("/api/v1/project")
-
-        lifecycle.ensure_started.assert_called_once_with(selection.configured)
-
-    def test_opening_a_project_starts_its_store(self, make_app, lifecycle):
-        client = make_app(store_lifecycle=lifecycle).test_client()
-        selection = client.application.config["APP_CONTEXT"]["store_selection"]
-
         _put(client)
 
-        [(store,), _] = lifecycle.ensure_started.call_args
-        assert store == selection.current
-        assert store.base_url == PROJECT_STORE
-
-    def test_looking_checking_or_a_refused_map_starts_nothing(
-        self, make_app, lifecycle
-    ):
-        client = make_app(store_lifecycle=lifecycle).test_client()
-
-        client.get("/api/v1/project")
-        client.post("/api/v1/project/check", json={"mapping": valid_mapping()})
-        _put(client, mapping={"not": "a map"})
-
-        lifecycle.ensure_started.assert_not_called()
+        for path in ("/api/v1/project/store-start", "/api/v1/project/store-stop"):
+            assert client.post(path).status_code in (404, 405)
+        assert "store_lifecycle" not in client.application.config["APP_CONTEXT"]
 
     def test_with_a_project_open_its_store_is_the_one_described(self, client):
         _put(client)

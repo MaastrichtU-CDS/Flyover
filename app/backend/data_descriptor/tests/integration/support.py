@@ -591,8 +591,8 @@ def build_app(work_dir: Path, store: FakeRdfStore, **settings: Any) -> Flask:
 
     ``work_dir`` replaces the ``/app/`` root the Docker image uses: the
     triplifier writes its output there and uploads are saved under it.
-    ``settings`` sets more of the app's settings (a store launcher's URL),
-    or other ones than the test app's own: it allows a project's map to name
+    ``settings`` sets more of the app's settings (the sites maps are read
+    from), or other ones than the test app's own: it allows a project's map to name
     the store on ``PROJECT_STORE_HOST``, which an installation does not
     until it says so.
     """
