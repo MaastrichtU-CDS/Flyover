@@ -38,24 +38,23 @@ Clone the repository and start Flyover:
 ./flyover.sh                    # or: ./flyover.sh start --pull always, for the newest images
 ```
 
-The script works on Linux and macOS, and on Windows in WSL2 or Git Bash (`sh flyover.sh`). It creates every
-container, starts Flyover, and says where to find it. `./flyover.sh stop` stops Flyover and leaves the RDF store
-running for anything else that uses it (`--all` stops the store too, which then stays off until you click **Start** in
-Flyover), and `./flyover.sh status` shows which containers run and where the store stands. By hand, the same start is `docker compose create` followed by
-`docker compose up -d flyover`.
+The script works on Linux and macOS, and on Windows in WSL2 or Git Bash (`sh flyover.sh`). It starts Flyover and its
+RDF store, and says where to find Flyover. `./flyover.sh stop` stops Flyover and leaves the RDF store running for
+anything else that uses it (`--store` stops the store instead, `--all` both), and `./flyover.sh status` shows which
+containers run and where the store stands. By hand, the same start is `docker compose up -d`.
 
 Flyover opens on its home page, which offers its workflows: RDF, and OMOP and CSV, which are still under development.
 Entering the RDF workflow asks for the project's JSON-LD map, or to continue without one (see [Projects](#projects)),
-and Flyover then starts the RDF store that choice needs: the one a project's map names, or the configured one for the
-standard RDF flow. Until then the store's container exists but does not run, so it takes no memory.
-Once started, the store comes back after a restart of the machine, until you stop it yourself; Flyover leaves a store
-someone stopped alone until you click **Start** in the strip at the top. You can also start it without Flyover, with
-`docker compose start rdf-store-graphdb` (or `docker start rdf-store`), or start everything at once with
-`docker compose up -d`, as before.
+and Flyover then works on the RDF store that choice names: the one a project's map names, or the configured one for
+the standard RDF flow, and says whether it could connect to it.
 
-To stop Flyover, use `./flyover.sh stop` (or `docker compose stop`). `docker compose down` removes the containers, the
-store's too, and Flyover can start a store but never create one: after a `down`, start Flyover with `./flyover.sh`,
-which creates them again.
+Flyover starts and stops no store itself. The store runs beside Flyover, started as above, or elsewhere
+(`FLYOVER_RDF_STORE_URL`). An installation with no use for an RDF store, or with one elsewhere, starts Flyover alone:
+`./flyover.sh start --store none` (or `docker compose up -d flyover`). A later `./flyover.sh start` adds the store
+while Flyover keeps running, and `./flyover.sh stop --store` takes it away again.
+
+To stop Flyover, use `./flyover.sh stop` (or `docker compose stop`). `docker compose down` removes the containers;
+the store's data stays under `stores/rdf/`.
 
 | Service        | URL                                            | Description                                     |
 |----------------|------------------------------------------------|-------------------------------------------------|
@@ -75,8 +74,9 @@ behaves identically with any of them. The backend is selected with a single
 COMPOSE_PROFILES=qlever   # or: graphdb | rdf4j
 ```
 
-After changing the preset, recreate the stack: `docker compose down`, then `docker compose create --build` and
-`docker compose up -d flyover`.
+After changing the preset, recreate the stack: `docker compose down`, then `./flyover.sh start --build` (or
+`docker compose up -d --build`). `./flyover.sh start --store qlever` chooses a store for one start, without
+editing `.env`.
 See [`stores/rdf/README.md`](stores/rdf/README.md) for the differences between the
 backends and details of the QLever integration.
 
@@ -97,7 +97,6 @@ flyover.sh             # starts, stops and checks Flyover (Linux, macOS, Windows
 docker-compose.yml     # orchestration: the flyover app + `include:` of every module
 app/                   # the Flyover application (Flask backend + Vue frontend, one image)
 stores/rdf/            # RDF store backends (graphdb/, rdf4j/, qlever/) + their compose.yml
-stores/launcher/       # starts a store's containers once a user chooses to work on it
 docs/                  # developer documentation
 example_data/          # synthetic datasets and JSON-LD mappings
 scripts/               # helper scripts (test stack, clearing GraphDB, ...)
@@ -216,11 +215,9 @@ with it), `*.example.org` (every host under `example.org`) or `*` (any host).
 
 Set them in `.env` or in your shell; `docker-compose.yml` passes them to the app.
 
-Flyover starts its own store only when you choose to work on it: by opening a project on it, or by continuing without
-a project. A store on another server is not Flyover's to start. Flyover stops its store only when you ask it to, as
-you leave the workflow, since other tools may use the store too. Flyover has no access to Docker itself: a small
-launcher service (`stores/launcher/`) starts and stops only the containers the stack labels as a store. If the store runs elsewhere, set `FLYOVER_STORE_LAUNCHER_URL` empty and Flyover takes the
-store as running.
+Flyover starts and stops no store, and has no access to Docker: the store a project works on has to run already,
+beside Flyover (see [Quick Start](#quick-start)) or elsewhere. The strip at the top says whether Flyover could
+connect to it.
 
 A map uploaded in a step is checked against the open project. The project's own map (the same schema) replaces the
 working copy, after asking if you added describe answers since it was loaded; another project's map asks whether to
