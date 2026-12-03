@@ -8,6 +8,7 @@ which is imported in a fresh process because it monkey-patches gevent.
 
 import json
 import os
+import re
 import subprocess
 import sys
 from dataclasses import replace
@@ -28,6 +29,7 @@ from services.suggestions import SuggestionService
 from tests.api.support import REPO, STORE_URL, api_settings
 
 PACKAGE_DIR = Path(app_factory.__file__).parent
+COMPOSE_FILE = PACKAGE_DIR.parents[2] / "docker-compose.yml"
 
 
 class TestSettingsFromTheEnvironment:
@@ -239,6 +241,53 @@ class TestTheSitesAMapIsReadFrom:
         )
 
         assert settings.allowed_map_hosts == ("git.example.org",)
+
+
+class TestTheComposeFile:
+    """What ``docker-compose.yml`` hands the app when the installer set
+    nothing: the same as the app's own defaults."""
+
+    @staticmethod
+    def _default(setting: str) -> str:
+        line = re.search(
+            rf"^\s*- {setting}=\$\{{{setting}:?-([^}}]*)\}}\s*$",
+            COMPOSE_FILE.read_text(encoding="utf-8"),
+            re.MULTILINE,
+        )
+        assert line, f"docker-compose.yml does not set {setting}"
+        return line.group(1)
+
+    def _settings(self) -> AppSettings:
+        return AppSettings.from_env(
+            {
+                **IN_DOCKER,
+                **{
+                    setting: self._default(setting)
+                    for setting in (
+                        "FLYOVER_ALLOWED_MAP_HOSTS",
+                        "FLYOVER_ALLOW_PRIVATE_MAP_HOSTS",
+                        "FLYOVER_ALLOWED_STORE_HOSTS",
+                    )
+                },
+            }
+        )
+
+    def test_it_lists_the_common_map_sites(self):
+        assert self._settings().allowed_map_hosts == COMMON_MAP_HOSTS
+
+    def test_it_allows_no_private_network_and_no_other_store_server(self):
+        settings = self._settings()
+
+        assert settings.allow_private_map_hosts is False
+        assert settings.allowed_store_hosts == ()
+
+    def test_a_list_set_empty_stays_empty(self):
+        # ${NAME-default}, not ${NAME:-default}: an installer who sets a
+        # list to nothing means nothing, not the default.
+        text = COMPOSE_FILE.read_text(encoding="utf-8")
+
+        assert "${FLYOVER_ALLOWED_MAP_HOSTS-" in text
+        assert "${FLYOVER_ALLOWED_STORE_HOSTS-" in text
 
 
 class TestTheDefaultWiring:

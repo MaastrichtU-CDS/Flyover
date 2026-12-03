@@ -53,6 +53,20 @@ services:
       # publishes for rdf-store. Shown in the UI; the app uses the URL above.
       - FLYOVER_RDF_STORE_PUBLIC_URL=${FLYOVER_RDF_STORE_PUBLIC_URL:-http://localhost:7200}
       - FLYOVER_REPOSITORY_NAME=${FLYOVER_REPOSITORY_NAME:-userRepo}
+      # What a project's map may make Flyover reach. Each list names hosts,
+      # separated by commas: example.org (and www.example.org with it),
+      # *.example.org (every host under example.org) or * (any host).
+      #
+      # The sites a map is read from by its web address: the common ones
+      # below, until set otherwise. Set empty, maps are opened from files only.
+      - FLYOVER_ALLOWED_MAP_HOSTS=${FLYOVER_ALLOWED_MAP_HOSTS-bitbucket.org,codeberg.org,git.sr.ht,github.com,gitlab.com,raw.githubusercontent.com,zenodo.org}
+      # Set to true to read maps from a listed site on a private network (a
+      # hospital's own GitLab). This machine itself is never read.
+      - FLYOVER_ALLOW_PRIVATE_MAP_HOSTS=${FLYOVER_ALLOW_PRIVATE_MAP_HOSTS:-false}
+      # The servers, besides the store above, that a map's endpoint may move
+      # the work to, and so send the data to. None, until set: a map that
+      # names a store on another server is then refused.
+      - FLYOVER_ALLOWED_STORE_HOSTS=${FLYOVER_ALLOWED_STORE_HOSTS-}
       - FLASK_ENV=production
       # Enable manual materialization of inferred triples in a separate graph.
       # Set to true when the RDF store does not perform reasoning (RDF4J, QLever),

@@ -138,9 +138,10 @@ link to the workflow led to, which waits for your answer:
 - **Continue with** the project this browser remembers, if there is one: it is offered first, with the describe
   answers you added to it.
 - **Open a project**: drop or browse for the project's JSON-LD map, or load it from a web address: the file's own, its
-  page on Codeberg, GitHub, GitLab or a similar site, or its Zenodo record or DOI. A Zenodo record that holds several
-  maps lists them to choose from. You may start from the project's empty template and upload your own filled-in map
-  later, in any step.
+  page on Bitbucket, Codeberg, GitHub, GitLab or SourceHut, or its Zenodo record or DOI (other sites once the
+  installation allows them, see [What a map may make Flyover reach](#what-a-map-may-make-flyover-reach)). A Zenodo
+  record that holds several maps lists them to choose from. You may start from the project's empty template and upload
+  your own filled-in map later, in any step.
 - **Create a JSON-LD** to share with your partners: describe your data model once, for the sites you work with. This
   choice is under development.
 - **Continue without a project**: the standard RDF flow, on Flyover's configured RDF store, as Flyover always worked.
@@ -181,6 +182,32 @@ While a project is open, every step works on the RDF store its map's top-level `
 An endpoint on `localhost` or `127.0.0.1` means the configured store with the repository the map names, because inside
 Flyover's container `localhost` is the container itself. Flyover never creates repositories: one the store lacks shows
 as unreachable in the strip.
+
+#### What a map may make Flyover reach
+
+A map decides where Flyover sends the data, and a map can come from anyone. Two lists, set by whoever installs Flyover,
+limit what a map may make Flyover reach. Each names hosts, separated by commas: `example.org` (and `www.example.org`
+with it), `*.example.org` (every host under `example.org`) or `*` (any host).
+
+| Setting | What it allows | When not set |
+|---------|----------------|--------------|
+| `FLYOVER_ALLOWED_STORE_HOSTS` | The servers, besides the configured store's own, that a map's `endpoint` may move the work to | None: a map that names a store on another server is refused |
+| `FLYOVER_ALLOWED_MAP_HOSTS` | The sites a map is read from by its web address | `bitbucket.org`, `codeberg.org`, `git.sr.ht`, `github.com`, `gitlab.com`, `raw.githubusercontent.com` and `zenodo.org`; set it empty and maps are opened from files only |
+| `FLYOVER_ALLOW_PRIVATE_MAP_HOSTS` | `true` lets a listed site be on a private network (a hospital's own GitLab) | `false` |
+
+- **The store.** A repository on the configured store's own server needs no leave, by its address, by the address
+  users reach it at, or as `localhost`. A map that names a store on any other server is refused, with the host to add
+  to `FLYOVER_ALLOWED_STORE_HOSTS`, and nothing is opened. Even for a server on the list, Flyover asks before it opens
+  the project: the question names the server the data you ingest, describe and annotate would be sent to, and it is
+  asked whether or not a project is open. Open such a project only if you trust that server and where the map came
+  from.
+- **The map's address.** Flyover's server fetches the address, so it reads only the listed sites, and never one on
+  this machine, on a link-local address (where cloud providers serve a machine's credentials) or, unless
+  `FLYOVER_ALLOW_PRIVATE_MAP_HOSTS` is `true`, on a private network. An address that sends Flyover on to another one
+  is followed at most five times, and each address is checked like the first. A map from anywhere else can still be
+  downloaded and opened as a file.
+
+Set them in `.env` or in your shell; `docker-compose.yml` passes them to the app.
 
 Flyover starts its own store only when you choose to work on it: by opening a project on it, or by continuing without
 a project. A store on another server is not Flyover's to start. Flyover stops its store only when you ask it to, as
