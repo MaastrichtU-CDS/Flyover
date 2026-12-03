@@ -127,6 +127,49 @@ describe('DescribeLandingView — uploading a semantic map', () => {
 
     expect(store.isTouched('db_age')).toBe(true)
   })
+
+  it("shows the map's warnings under the upload form, and does not call the upload a success", async () => {
+    const mapWarning = {
+      path: 'databases.db.tables.t.columns',
+      message: "Table 't': columns 'a' and 'b' all map to the variable 'age'",
+      suggestion: "Only column 'a' is annotated with it.",
+    }
+    api.post.mockResolvedValue({
+      data: { valid: true, validation_warnings: [], map_warnings: [mapWarning] },
+    })
+
+    const wrapper = mountLanding()
+    await flushPromises()
+    await uploadMap(wrapper, EMPTY_MAP)
+
+    // The map was opened all the same ...
+    expect(db.saveData).toHaveBeenCalledWith(
+      'metadata',
+      expect.objectContaining({ key: 'semantic_map' }),
+    )
+    // ... and its warning shows under the form, which stays for another map.
+    expect(wrapper.find('form').exists()).toBe(true)
+    expect(wrapper.find('.map-warnings').text()).toContain(mapWarning.message)
+    expect(wrapper.find('.map-warnings').text()).toContain(mapWarning.suggestion)
+    expect(useStatusStore().messages).toEqual([])
+  })
+
+  it('says the map was uploaded, and shows no warnings, when it has none', async () => {
+    api.post.mockResolvedValue({
+      data: { valid: true, validation_warnings: [], map_warnings: [] },
+    })
+
+    const wrapper = mountLanding()
+    await flushPromises()
+    await uploadMap(wrapper, EMPTY_MAP)
+
+    // The form stays, ready for another map.
+    expect(wrapper.find('form').exists()).toBe(true)
+    expect(wrapper.find('.map-warnings').exists()).toBe(false)
+    expect(useStatusStore().messages.map((m) => m.text)).toEqual([
+      expect.stringContaining('Global semantic map uploaded successfully'),
+    ])
+  })
 })
 
 describe('DescribeLandingView — an upload and the open project', () => {
