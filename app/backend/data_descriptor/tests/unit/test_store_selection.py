@@ -16,6 +16,9 @@ sys.path.insert(0, str(Path(__file__).parent.parent.parent))
 from services.store_selection import (  # noqa: E402
     CONFIGURED,
     LOCALHOST_NOTE,
+    OTHER_ADDRESS,
+    OTHER_REPOSITORY,
+    OTHER_SERVER,
     PROJECT,
     PUBLIC_ADDRESS_NOTE,
     SelectedStoreService,
@@ -65,7 +68,13 @@ class TestTheStoreAnEndpointNames:
         )
 
         assert address == StoreAddress(
-            "https://store.example.org", "aya", PROJECT, "", external=True
+            "https://store.example.org",
+            "aya",
+            PROJECT,
+            "",
+            external=True,
+            map_endpoint="https://store.example.org/repositories/aya",
+            mismatch=OTHER_SERVER,
         )
         assert address.describe()["external"] is True
 
@@ -221,6 +230,8 @@ class TestAStoreOnAnotherServer:
             PROJECT,
             PUBLIC_ADDRESS_NOTE,
             "https://graphdb.hospital.example",
+            map_endpoint="https://graphdb.hospital.example/repositories/aya",
+            mismatch=OTHER_REPOSITORY,
         )
         assert other.external is False
         assert same.source == CONFIGURED
@@ -245,6 +256,184 @@ class TestAStoreOnAnotherServer:
         assert selection.for_endpoint(None) is CONFIGURED_STORE
         with pytest.raises(StoreNotAllowed):
             selection.for_endpoint("https://store.example.org/repositories/aya")
+
+
+class TestHowAMapsPlaceDiffers:
+    """The place a map's endpoint names against the store the installation
+    is set up with: the default one here runs beside Flyover, which reaches
+    it as rdf-store, and its users as localhost."""
+
+    BESIDE = StoreAddress(
+        "http://rdf-store:7200", "userRepo", public_base_url="http://localhost:7200"
+    )
+
+    @pytest.mark.parametrize(
+        "endpoint",
+        [
+            "http://localhost:7200/repositories/userRepo",
+            "http://localhost:7200/repositories/userRepo/statements",
+            # Another name of this machine is the same place.
+            "http://127.0.0.1:7200/repositories/userRepo",
+            "http://[::1]:7200/repositories/userRepo",
+            # The address Flyover itself reaches the store at.
+            "http://rdf-store:7200/repositories/userRepo",
+            "http://flyover:s3cret@localhost:7200/repositories/userRepo",
+        ],
+    )
+    def test_a_map_that_names_the_installations_store_differs_in_nothing(
+        self, endpoint
+    ):
+        address = store_for_endpoint(endpoint, self.BESIDE)
+
+        assert address.mismatch == ""
+        assert address.source == CONFIGURED
+        assert address.describe()["mismatch"] == ""
+
+    @pytest.mark.parametrize("endpoint", [None, "", "  "])
+    def test_a_map_that_names_no_place_differs_in_nothing(self, endpoint):
+        address = store_for_endpoint(endpoint, self.BESIDE)
+
+        assert address.mismatch == ""
+        assert address.map_endpoint == ""
+
+    @pytest.mark.parametrize(
+        "endpoint",
+        [
+            "http://localhost:7200/repositories/aya",
+            "http://rdf-store:7200/repositories/aya/statements",
+        ],
+    )
+    def test_another_repository_on_the_installations_store(self, endpoint):
+        address = store_for_endpoint(endpoint, self.BESIDE)
+
+        assert address.mismatch == OTHER_REPOSITORY
+        assert address.repository == "aya"
+        assert address.external is False
+
+    @pytest.mark.parametrize(
+        "endpoint",
+        [
+            # Another port, another path, another scheme.
+            "http://localhost:7201/repositories/userRepo",
+            "http://localhost:7200/graphdb/repositories/userRepo",
+            "https://localhost:7200/repositories/userRepo",
+            "http://127.0.0.1:8080/repositories/aya",
+        ],
+    )
+    def test_an_address_on_this_machine_that_is_not_the_stores(self, endpoint):
+        address = store_for_endpoint(endpoint, self.BESIDE)
+
+        assert address.mismatch == OTHER_ADDRESS
+        # Flyover works on its configured store all the same.
+        assert address.base_url == "http://rdf-store:7200"
+        assert address.external is False
+
+    def test_an_address_on_this_machine_counts_before_the_repository(self):
+        address = store_for_endpoint(
+            "http://localhost:7201/repositories/aya", self.BESIDE
+        )
+
+        assert address.mismatch == OTHER_ADDRESS
+        assert address.repository == "aya"
+
+    def test_the_configured_store_itself_still_says_its_address_differs(self):
+        address = store_for_endpoint(
+            "http://localhost:7201/repositories/userRepo", self.BESIDE
+        )
+
+        assert address.source == CONFIGURED
+        assert address.same_store(self.BESIDE)
+        assert address.mismatch == OTHER_ADDRESS
+        assert address.map_endpoint == "http://localhost:7201/repositories/userRepo"
+
+    def test_localhost_is_another_address_than_a_store_reached_elsewhere(self):
+        elsewhere = StoreAddress(
+            "http://rdf-store:7200",
+            "userRepo",
+            public_base_url="https://graphdb.hospital.example",
+        )
+
+        address = store_for_endpoint(
+            "http://localhost:7200/repositories/userRepo", elsewhere
+        )
+
+        assert address.mismatch == OTHER_ADDRESS
+        assert address.describe()["url"] == (
+            "https://graphdb.hospital.example/repositories/userRepo"
+        )
+
+    def test_without_a_public_address_flyover_takes_the_maps_word(self):
+        # Flyover knows the store only as its container reaches it, so it
+        # cannot tell which address on this machine is the store's.
+        address = store_for_endpoint(
+            "http://localhost:7201/repositories/userRepo", CONFIGURED_STORE
+        )
+        other = store_for_endpoint(
+            "http://localhost:7201/repositories/aya", CONFIGURED_STORE
+        )
+
+        assert address.mismatch == ""
+        assert other.mismatch == OTHER_REPOSITORY
+
+    @pytest.mark.parametrize(
+        "endpoint, mismatch",
+        [
+            ("http://localhost:7200/repositories/userRepo", ""),
+            ("http://127.0.0.1:7200/repositories/userRepo", ""),
+            ("http://localhost:7201/repositories/userRepo", OTHER_ADDRESS),
+            ("http://localhost:7200/repositories/aya", OTHER_REPOSITORY),
+        ],
+    )
+    def test_a_store_configured_on_this_machine_is_compared_by_its_own_address(
+        self, endpoint, mismatch
+    ):
+        # Flyover run outside Docker, with its store on the same machine.
+        on_this_machine = StoreAddress("http://localhost:7200", "userRepo")
+
+        assert store_for_endpoint(endpoint, on_this_machine).mismatch == mismatch
+
+    @pytest.mark.parametrize(
+        "endpoint",
+        [
+            "https://store.example.org/repositories/userRepo",
+            "https://store.example.org/repositories/aya",
+        ],
+    )
+    def test_another_server_whatever_its_repository(self, endpoint):
+        address = store_for_endpoint(endpoint, self.BESIDE, ALLOWED)
+
+        assert address.mismatch == OTHER_SERVER
+        assert address.external is True
+        assert address.describe()["mismatch"] == "server"
+
+    def test_the_browser_is_told_what_the_map_wrote_without_credentials(self):
+        address = store_for_endpoint(
+            "https://flyover:s3cret@store.example.org/repositories/aya/statements?x=1",
+            self.BESIDE,
+            ALLOWED,
+        )
+
+        assert address.describe()["mapEndpoint"] == (
+            "https://store.example.org/repositories/aya"
+        )
+        assert "s3cret" not in str(address.describe())
+
+    def test_the_address_shown_for_a_localhost_map_stays_the_public_one(self):
+        address = store_for_endpoint(
+            "http://localhost:7201/repositories/aya", self.BESIDE
+        )
+
+        described = address.describe()
+        assert described["mapEndpoint"] == "http://localhost:7201/repositories/aya"
+        assert described["url"] == "http://localhost:7200/repositories/aya"
+
+    def test_what_a_map_wrote_makes_no_other_store(self):
+        named = store_for_endpoint(
+            "http://localhost:7201/repositories/userRepo", self.BESIDE
+        )
+
+        assert named.same_store(self.BESIDE)
+        assert named.key == self.BESIDE.key
 
 
 class TestTheAddressShown:
@@ -303,6 +492,8 @@ class TestAStoreAddress:
             "source": PROJECT,
             "note": "a note",
             "external": False,
+            "mapEndpoint": "",
+            "mismatch": "",
         }
 
     def test_the_same_store_written_differently_is_the_same_store(self):

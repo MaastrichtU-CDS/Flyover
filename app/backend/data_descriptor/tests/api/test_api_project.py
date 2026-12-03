@@ -31,6 +31,9 @@ CONFIGURED_STORE = {
     "source": "configured",
     "note": "",
     "external": False,
+    # No map named it.
+    "mapEndpoint": "",
+    "mismatch": "",
 }
 
 
@@ -110,6 +113,8 @@ class TestTheOpenProject:
             "note": "",
             # Another server than the configured store's: the data goes there.
             "external": True,
+            "mapEndpoint": f"{PROJECT_STORE}/repositories/userRepo",
+            "mismatch": "server",
         }
         # Working without a project would mean the configured store.
         assert described["configuredStore"] == CONFIGURED_STORE
@@ -203,6 +208,8 @@ class TestOpeningAProject:
             "note": LOCALHOST_NOTE,
             # Another repository, on the configured store's own server.
             "external": False,
+            "mapEndpoint": "http://localhost:7200/repositories/aya",
+            "mismatch": "repository",
         }
         # ...and reached at the configured store's address.
         assert selection.current.base_url == STORE_URL
@@ -447,10 +454,57 @@ class TestOpeningAProject:
             "source": "project",
             "note": PUBLIC_ADDRESS_NOTE,
             "external": False,
+            # As the map wrote its server.
+            "mapEndpoint": "https://GraphDB.hospital.example:443/repositories/aya",
+            "mismatch": "repository",
         }
         # Reached where the app reaches the configured store.
         assert selection.current.base_url == STORE_URL
         assert selection.current.repository == "aya"
+
+    def test_a_map_that_names_another_address_on_this_machine_is_told_so(
+        self, doubles, spa_dir
+    ):
+        # The store runs beside Flyover, and its users reach it at
+        # localhost:7200; the map was written for one at another port.
+        settings = replace(
+            doubles.settings, rdf_store_public_url="http://localhost:7200"
+        )
+        app = create_app(settings, context=doubles.context(), spa_dir=str(spa_dir))
+        client = app.test_client()
+
+        opened = _put(
+            client, _with_endpoint("http://localhost:7201/repositories/aya/statements")
+        ).get_json()["store"]
+
+        # Flyover works on its configured store, with the map's repository...
+        assert opened["url"] == "http://localhost:7200/repositories/aya"
+        # ...and says what the map wrote, and that it is not that.
+        assert opened["mapEndpoint"] == "http://localhost:7201/repositories/aya"
+        assert opened["mismatch"] == "address"
+        # The status bar hears the same with every check of the store.
+        status = client.get("/api/v1/project/store-status").get_json()
+        assert status["store"] == opened
+        # Without the project, there is no map to differ from.
+        closed = client.delete("/api/v1/project").get_json()["store"]
+        assert (closed["mapEndpoint"], closed["mismatch"]) == ("", "")
+
+    def test_a_map_that_names_the_installations_store_differs_in_nothing(
+        self, doubles, spa_dir
+    ):
+        settings = replace(
+            doubles.settings, rdf_store_public_url="http://localhost:7200"
+        )
+        app = create_app(settings, context=doubles.context(), spa_dir=str(spa_dir))
+
+        opened = _put(
+            app.test_client(),
+            _with_endpoint(f"http://127.0.0.1:7200/repositories/{REPO}/statements"),
+        ).get_json()["store"]
+
+        assert opened["mismatch"] == ""
+        assert opened["source"] == "configured"
+        assert opened["mapEndpoint"] == f"http://127.0.0.1:7200/repositories/{REPO}"
 
     @pytest.mark.parametrize(
         "body", [{}, {"mapping": "a map"}, {"mapping": ["a", "map"]}, ["mapping"]]
@@ -555,6 +609,8 @@ class TestCheckingAMap:
                 "source": "project",
                 "note": "",
                 "external": True,
+                "mapEndpoint": f"{PROJECT_STORE}/repositories/userRepo",
+                "mismatch": "server",
             },
         }
         assert session_cache.jsonld_mapping is None
