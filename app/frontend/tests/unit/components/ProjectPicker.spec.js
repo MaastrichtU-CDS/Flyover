@@ -467,8 +467,9 @@ describe('ProjectPicker', () => {
       const field = wrapper.find('#project-map-url')
       const help = wrapper.find(`#${field.attributes('aria-describedby')}`)
       expect(help.text().replace(/\s+/g, ' ')).toBe(
-        "The file's own address, its page on Codeberg, GitHub, GitLab or a similar " +
-          'site, or its Zenodo record or DOI.'
+        "The file's own address, its page on Bitbucket, Codeberg, GitHub, GitLab or " +
+          'SourceHut, or its Zenodo record or DOI. Other sites work once whoever installed ' +
+          'Flyover allows them.'
       )
     })
 

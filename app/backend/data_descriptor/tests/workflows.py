@@ -72,6 +72,7 @@ SHARED = frozenset(
         "test_allowed_hosts.py",
         "test_convert_legacy_mapping.py",
         "test_loaders.py",
+        "test_map_sources.py",
         "test_mapping_schema.py",
         "test_mapping_validator.py",
         "test_project_map_fetch.py",

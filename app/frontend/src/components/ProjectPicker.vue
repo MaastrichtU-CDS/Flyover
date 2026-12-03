@@ -575,8 +575,9 @@ function back() {
                 id="project-map-url-help"
                 class="form-text text-muted"
               >
-                The file's own address, its page on Codeberg, GitHub, GitLab or a similar
-                site, or its Zenodo record or DOI.
+                The file's own address, its page on Bitbucket, Codeberg, GitHub, GitLab or
+                SourceHut, or its Zenodo record or DOI. Other sites work once whoever installed
+                Flyover allows them.
               </small>
             </form>
 

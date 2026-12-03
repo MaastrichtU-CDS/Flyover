@@ -18,6 +18,7 @@ wiring production uses.
 import json
 import os
 from dataclasses import dataclass
+from functools import partial
 from typing import Any, Dict, Mapping, Optional, Tuple
 from urllib.parse import urlsplit
 
@@ -37,6 +38,7 @@ from controllers import (
 )
 from services.describe_service import DescribeService
 from services.ingest_service import IngestService
+from services.map_sources import COMMON_MAP_HOSTS, MapSources
 from services.project_service import ProjectService, fetch_map
 from services.rdf_store_service import RDFStoreService
 from services.store_datasets import StoreDatasets
@@ -81,6 +83,11 @@ class AppSettings:
         allowed_store_hosts: The servers, besides the configured store's,
             that a project's map may move the work to (and so send the data
             to); none unless the installation names them.
+        allowed_map_hosts: The sites a project's map may be read from by
+            its web address: the common ones, unless the installation says
+            otherwise.
+        allow_private_map_hosts: Whether such a site may be on a private
+            network, as a hospital's own code hosting site is.
     """
 
     rdf_store_url: str
@@ -92,6 +99,8 @@ class AppSettings:
     store_launcher_url: str = ""
     rdf_store_module: str = "rdf-store"
     allowed_store_hosts: Tuple[str, ...] = ()
+    allowed_map_hosts: Tuple[str, ...] = COMMON_MAP_HOSTS
+    allow_private_map_hosts: bool = False
 
     @property
     def state_file(self) -> str:
@@ -117,11 +126,21 @@ class AppSettings:
             or "rdf-store",
         }
         # What a project's map may make Flyover reach (see
-        # utils/allowed_hosts.py).
+        # utils/allowed_hosts.py). An unset list keeps its default; one set
+        # to nothing allows nothing.
         reach = {
             "allowed_store_hosts": parse_allowed_hosts(
                 env.get("FLYOVER_ALLOWED_STORE_HOSTS")
             ),
+            "allowed_map_hosts": parse_allowed_hosts(
+                env.get("FLYOVER_ALLOWED_MAP_HOSTS"), COMMON_MAP_HOSTS
+            ),
+            "allow_private_map_hosts": (
+                env.get("FLYOVER_ALLOW_PRIVATE_MAP_HOSTS") or ""
+            )
+            .strip()
+            .lower()
+            == "true",
         }
         if rdf_store_url and repo:
             # Assume it is running in Docker
@@ -364,7 +383,15 @@ def build_app_context(
         "get_semantic_map": lambda sc, database_key=None, table_key=None: (
             get_semantic_map_for_annotation(sc, database_key, table_key)
         ),
-        "fetch_map": fetch_map,
+        # A project's map from a web address, read only from where the
+        # installation allows.
+        "fetch_map": partial(
+            fetch_map,
+            sources=MapSources(
+                hosts=settings.allowed_map_hosts,
+                allow_private=settings.allow_private_map_hosts,
+            ),
+        ),
         # The datasets of a store (a store service), for the status bar's panel.
         "store_datasets": lambda store: StoreDatasets(store.rdf_store_url, store.repo),
     }

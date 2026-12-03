@@ -222,8 +222,9 @@ def fetch_project_map():
     uploaded file. An address that leads to several maps (a Zenodo record)
     answers ``{"message": "...", "choices": [{"name", "url", "size"}, ...],
     "sourceUrl": "..."}`` instead: the browser asks which one and fetches its
-    url. An unusable address is a 400; an address that could not be fetched,
-    or did not return a map, a 502.
+    url. An unusable address, or one this installation does not read maps
+    from (``services/map_sources.py``), is a 400; an address that could not
+    be fetched, or did not return a map, a 502.
     """
     url = json_object_body().get("url")
     if not isinstance(url, str) or not url.strip():

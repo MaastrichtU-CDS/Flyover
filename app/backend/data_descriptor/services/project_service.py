@@ -42,11 +42,12 @@ import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
-from urllib.parse import unquote, urlsplit
+from urllib.parse import unquote, urljoin, urlsplit
 
 import requests
 
 from loaders import JSONLDMapping
+from services.map_sources import MapSourceRefused, MapSources
 from services.store_selection import (
     STORE_HOSTS_SETTING,
     StoreAddress,
@@ -524,6 +525,8 @@ class ProjectService:
 MAX_FETCHED_MAP_BYTES = 20 * 1024 * 1024
 # Seconds to connect, and to wait between bytes once connected.
 FETCH_TIMEOUT = (5, 30)
+# How often an address may send Flyover on to another one.
+MAX_REDIRECTS = 5
 FETCH_ACCEPT = "application/ld+json, application/json;q=0.9, */*;q=0.1"
 # Zenodo's API answers application/ld+json with the record's schema.org
 # description, which lists no files.
@@ -549,9 +552,12 @@ FILE_FAILURES = {
     "timeout": "{The_file}, {address}, did not answer in time.",
     "unreachable": "Flyover could not reach {the_file}, {address}.",
     "too-large": "{The_file}, {address}, is larger than {limit} MB.",
+    "redirects": "{The_file}, {address}, sent Flyover on too many times.",
     "not-json": "{The_file}, {address}, is not JSON.",
     "not-map": "{The_file}, {address}, is not a JSON-LD map.",
 }
+# The reason of an address Flyover may not read (see services/map_sources.py).
+REFUSED = "refused"
 # Answers a visitor without access gets: not found, refused, or a sign-in
 # page instead of the file.
 NO_ACCESS_ANSWERS = (401, 403, 404)
@@ -574,8 +580,9 @@ class MapFetchError(Exception):
         self.message = message
         # False when the address itself is unusable, True when fetching failed.
         self.upstream = upstream
-        # What went wrong (status, timeout, unreachable, too-large, not-json
-        # or not-map), and the HTTP status for "status".
+        # What went wrong (status, timeout, unreachable, too-large, redirects,
+        # not-json, not-map, or refused: an address Flyover may not read),
+        # and the HTTP status for "status".
         self.reason = reason
         self.status = status
 
@@ -593,13 +600,21 @@ class MapFileChoice(Exception):
         self.choices = choices
 
 
-def fetch_map(url: str) -> Tuple[Dict[str, Any], str]:
+def fetch_map(
+    url: str, sources: Optional[MapSources] = None
+) -> Tuple[Dict[str, Any], str]:
     """The JSON-LD map at ``url``, and a file name to show for it.
 
     The server fetches the map, not the browser: a browser may only read
     another site's file when that site allows it, which institutional
     servers often do not. Only http(s) is fetched, with time and size
     limits; what comes back still has to pass the project check.
+
+    ``sources`` says which addresses may be read (the sites maps are
+    commonly shared on, unless the installation says otherwise; see
+    ``services/map_sources.py``). Every address Flyover reads has to pass
+    it: the one given, the raw file or the record's file it leads to, and
+    any address one of those sends Flyover on to.
 
     A link to a file's page on a code hosting site (Bitbucket, Forgejo,
     Gitea, GitHub, GitLab, SourceHut; see utils.raw_file_address) is read
@@ -612,10 +627,11 @@ def fetch_map(url: str) -> Tuple[Dict[str, Any], str]:
     holds several asks which one (MapFileChoice).
 
     Raises:
-        MapFetchError: the address is unusable, could not be fetched, or
-            did not return a JSON object.
+        MapFetchError: the address is unusable or may not be read, could not
+            be fetched, or did not return a JSON object.
         MapFileChoice: the address names a Zenodo record with several maps.
     """
+    sources = sources or MapSources()
     url = (url or "").strip()
     parts = urlsplit(url)
     if parts.scheme.lower() not in ("http", "https") or not parts.hostname:
@@ -625,27 +641,29 @@ def fetch_map(url: str) -> Tuple[Dict[str, Any], str]:
         )
     record = zenodo_record(url)
     if record is not None:
-        return _map_from_zenodo(record)
+        return _map_from_zenodo(record, sources)
     file_name = os.path.basename(unquote(parts.path)) or "map.jsonld"
     raw = raw_file_address(url)
     if raw is None:
-        return _fetch_json(url), file_name
+        return _fetch_json(url, sources), file_name
     try:
-        return _fetch_json(raw), file_name
+        return _fetch_json(raw, sources), file_name
     except MapFetchError as error:
         raw_error = error
     # A host that did not answer for the raw file will not for the page.
     if raw_error.reason not in ("timeout", "unreachable"):
         try:
-            return _fetch_json(url), file_name
+            return _fetch_json(url, sources), file_name
         except MapFetchError:
             pass
     raise _about_the_file(raw_error, raw, RAW_FILE, PRIVATE_HINT)
 
 
-def _map_from_zenodo(record: ZenodoRecord) -> Tuple[Dict[str, Any], str]:
+def _map_from_zenodo(
+    record: ZenodoRecord, sources: MapSources
+) -> Tuple[Dict[str, Any], str]:
     """The map in a Zenodo record, and its file name."""
-    files, shared = _zenodo_files(record)
+    files, shared = _zenodo_files(record, sources)
     for suffix, kind in MAP_FILE_KINDS:
         maps = [f for f in files if f["name"].lower().endswith(suffix)]
         if maps:
@@ -664,7 +682,7 @@ def _map_from_zenodo(record: ZenodoRecord) -> Tuple[Dict[str, Any], str]:
         )
     [only] = maps
     try:
-        mapping = _fetch_json(only["url"])
+        mapping = _fetch_json(only["url"], sources)
     except MapFetchError as error:
         raise _about_the_file(
             error, only["url"], ZENODO_FILE, RESTRICTED_HINT
@@ -672,7 +690,9 @@ def _map_from_zenodo(record: ZenodoRecord) -> Tuple[Dict[str, Any], str]:
     return mapping, os.path.basename(only["name"])
 
 
-def _zenodo_files(record: ZenodoRecord) -> Tuple[List[Dict[str, Any]], bool]:
+def _zenodo_files(
+    record: ZenodoRecord, sources: MapSources
+) -> Tuple[List[Dict[str, Any]], bool]:
     """The files of a Zenodo record, as ``{"name", "url", "size"}``, and
     whether the record shares its files openly.
 
@@ -681,7 +701,7 @@ def _zenodo_files(record: ZenodoRecord) -> Tuple[List[Dict[str, Any]], bool]:
     Zenodo runs on, keeps them under ``entries``.
     """
     try:
-        body = _fetch_json(record.api_address, accept=ZENODO_ACCEPT)
+        body = _fetch_json(record.api_address, sources, accept=ZENODO_ACCEPT)
     except MapFetchError as error:
         raise _about_zenodo(error, record) from None
     version = str(body.get("id") or "")
@@ -713,7 +733,10 @@ def _zenodo_files(record: ZenodoRecord) -> Tuple[List[Dict[str, Any]], bool]:
 
 
 def _about_zenodo(error: MapFetchError, record: ZenodoRecord) -> MapFetchError:
-    """``error``, met asking Zenodo's API for ``record``, worded about it."""
+    """``error``, met asking Zenodo's API for ``record``, worded about it.
+    An address Flyover may not read says so itself."""
+    if error.reason == REFUSED:
+        return error
     number = record.record_id
     if error.status == 404:
         message = f"Zenodo has no record {number}."
@@ -730,40 +753,15 @@ def _about_zenodo(error: MapFetchError, record: ZenodoRecord) -> MapFetchError:
     return MapFetchError(message, reason=error.reason, status=error.status)
 
 
-def _fetch_json(url: str, accept: str = FETCH_ACCEPT) -> Dict[str, Any]:
+def _fetch_json(
+    url: str, sources: MapSources, accept: str = FETCH_ACCEPT
+) -> Dict[str, Any]:
     """The JSON object at ``url``.
 
     Raises:
         MapFetchError: with the reason, worded about "that address".
     """
-    try:
-        with requests.get(
-            url, timeout=FETCH_TIMEOUT, stream=True, headers={"Accept": accept}
-        ) as response:
-            if response.status_code != 200:
-                raise MapFetchError(
-                    f"The address answered with HTTP {response.status_code}.",
-                    reason="status",
-                    status=response.status_code,
-                )
-            declared = response.headers.get("Content-Length", "")
-            if declared.isdigit() and int(declared) > MAX_FETCHED_MAP_BYTES:
-                raise _too_large()
-            received = bytearray()
-            for chunk in response.iter_content(64 * 1024):
-                received.extend(chunk)
-                if len(received) > MAX_FETCHED_MAP_BYTES:
-                    raise _too_large()
-    except requests.Timeout:
-        raise MapFetchError(
-            "The address did not answer in time.", reason="timeout"
-        ) from None
-    except requests.RequestException as error:
-        # The error repeats the URL, which may carry credentials.
-        logger.info("Fetching a map failed (%s)", type(error).__name__)
-        raise MapFetchError(
-            "Flyover could not reach that address.", reason="unreachable"
-        ) from None
+    received = _read(url, sources, accept)
     try:
         mapping = json.loads(bytes(received).decode("utf-8-sig"))
     except (UnicodeDecodeError, ValueError):
@@ -778,12 +776,85 @@ def _fetch_json(url: str, accept: str = FETCH_ACCEPT) -> Dict[str, Any]:
     return mapping
 
 
+def _read(url: str, sources: MapSources, accept: str) -> bytearray:
+    """What ``url`` returns, following where it sends Flyover on to.
+
+    Every address is checked against ``sources`` before it is asked, and
+    Flyover follows by hand: left to ``requests``, an allowed address could
+    send it on to one it must not read.
+    """
+    address = url
+    try:
+        for hop in range(MAX_REDIRECTS + 1):
+            _check_source(address, sources, sent_on=hop > 0)
+            with requests.get(
+                address,
+                timeout=FETCH_TIMEOUT,
+                stream=True,
+                headers={"Accept": accept},
+                allow_redirects=False,
+            ) as response:
+                if response.is_redirect:
+                    address = urljoin(address, response.headers["Location"])
+                    continue
+                if response.status_code != 200:
+                    raise MapFetchError(
+                        f"The address answered with HTTP {response.status_code}.",
+                        reason="status",
+                        status=response.status_code,
+                    )
+                declared = response.headers.get("Content-Length", "")
+                if declared.isdigit() and int(declared) > MAX_FETCHED_MAP_BYTES:
+                    raise _too_large()
+                received = bytearray()
+                for chunk in response.iter_content(64 * 1024):
+                    received.extend(chunk)
+                    if len(received) > MAX_FETCHED_MAP_BYTES:
+                        raise _too_large()
+                return received
+    except requests.Timeout:
+        raise MapFetchError(
+            "The address did not answer in time.", reason="timeout"
+        ) from None
+    except requests.RequestException as error:
+        # The error repeats the URL, which may carry credentials.
+        logger.info("Fetching a map failed (%s)", type(error).__name__)
+        raise MapFetchError(
+            "Flyover could not reach that address.", reason="unreachable"
+        ) from None
+    raise MapFetchError(
+        "The address sent Flyover on to another one too many times.",
+        reason="redirects",
+    )
+
+
+def _check_source(address: str, sources: MapSources, sent_on: bool) -> None:
+    """Pass when Flyover may read ``address``; ``sent_on`` says another
+    address led to it.
+
+    Raises:
+        MapFetchError: Flyover may not read it, with why.
+    """
+    try:
+        sources.check(address)
+    except MapSourceRefused as refused:
+        message = refused.message
+        if sent_on:
+            message = (
+                "That address sends Flyover on to "
+                f"{shown_address(address)}. {message}"
+            )
+        raise MapFetchError(message, upstream=False, reason=REFUSED) from None
+
+
 def _about_the_file(
     error: MapFetchError, address: str, the_file: str, hint: str
 ) -> MapFetchError:
     """``error``, met fetching the file at ``address`` that a page or record
     led to, worded about that file; ``hint`` follows when access was
-    refused."""
+    refused. An address Flyover may not read says so itself."""
+    if error.reason == REFUSED:
+        return error
     message = FILE_FAILURES[error.reason].format(
         The_file=the_file[0].upper() + the_file[1:],
         the_file=the_file,

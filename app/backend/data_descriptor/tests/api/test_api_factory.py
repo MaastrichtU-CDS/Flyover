@@ -15,10 +15,13 @@ from pathlib import Path
 from unittest.mock import create_autospec
 
 import pytest
+import responses
 
 import app_factory
 from app_factory import AppSettings, SessionCache, build_app_context, create_app
 from services.ingest_service import IngestService
+from services.map_sources import COMMON_MAP_HOSTS, MapSources
+from services.project_service import MapFetchError, fetch_map
 from services.rdf_store_service import RDFStoreService
 from services.store_selection import SelectedStoreService, StoreAddress, StoreSelection
 from services.suggestions import SuggestionService
@@ -190,6 +193,54 @@ class TestTheStoreServersAMapMayName:
         assert settings.allowed_store_hosts == ("store.example.org",)
 
 
+class TestTheSitesAMapIsReadFrom:
+    """``FLYOVER_ALLOWED_MAP_HOSTS`` and ``FLYOVER_ALLOW_PRIVATE_MAP_HOSTS``,
+    in and outside Docker."""
+
+    @IN_DOCKER_OR_NOT
+    def test_an_installation_that_says_nothing_reads_the_common_sites(self, base):
+        settings = AppSettings.from_env(dict(base))
+
+        assert settings.allowed_map_hosts == COMMON_MAP_HOSTS
+        assert settings.allow_private_map_hosts is False
+
+    @IN_DOCKER_OR_NOT
+    def test_the_sites_it_lists_and_the_switch_are_read(self, base):
+        settings = AppSettings.from_env(
+            {
+                **base,
+                "FLYOVER_ALLOWED_MAP_HOSTS": "git.hospital.example zenodo.org",
+                "FLYOVER_ALLOW_PRIVATE_MAP_HOSTS": " True ",
+            }
+        )
+
+        assert settings.allowed_map_hosts == ("git.hospital.example", "zenodo.org")
+        assert settings.allow_private_map_hosts is True
+
+    @pytest.mark.parametrize("value", ["", "  ", ","])
+    def test_a_list_set_to_nothing_allows_no_site(self, value):
+        settings = AppSettings.from_env(
+            {**IN_DOCKER, "FLYOVER_ALLOWED_MAP_HOSTS": value}
+        )
+
+        assert settings.allowed_map_hosts == ()
+
+    @pytest.mark.parametrize("value", ["", "false", "0", "no", "yes", "1", "on"])
+    def test_only_the_word_true_allows_private_networks(self, value):
+        settings = AppSettings.from_env(
+            {**IN_DOCKER, "FLYOVER_ALLOW_PRIVATE_MAP_HOSTS": value}
+        )
+
+        assert settings.allow_private_map_hosts is False
+
+    def test_an_entry_that_is_no_host_is_left_out(self):
+        settings = AppSettings.from_env(
+            {**IN_DOCKER, "FLYOVER_ALLOWED_MAP_HOSTS": "git.example.org, -oops-"}
+        )
+
+        assert settings.allowed_map_hosts == ("git.example.org",)
+
+
 class TestTheDefaultWiring:
     def test_create_app_builds_the_real_services_and_folders(self, tmp_path):
         settings = api_settings(tmp_path)
@@ -337,6 +388,34 @@ class TestTheAllowedStoreServers:
         selection = build_app_context(settings)["store_selection"]
 
         assert selection.allowed_hosts == ("store.hospital.example",)
+
+
+class TestTheAllowedMapSites:
+    def test_a_map_is_fetched_from_the_installations_sites_only(self, tmp_path):
+        settings = replace(
+            api_settings(tmp_path),
+            allowed_map_hosts=("git.hospital.example",),
+            allow_private_map_hosts=True,
+        )
+
+        fetch = build_app_context(settings)["fetch_map"]
+
+        assert fetch.func is fetch_map
+        assert fetch.keywords == {
+            "sources": MapSources(hosts=("git.hospital.example",), allow_private=True)
+        }
+
+    def test_the_default_wiring_refuses_a_site_that_is_not_listed(self, tmp_path):
+        fetch = build_app_context(api_settings(tmp_path))["fetch_map"]
+
+        with responses.RequestsMock() as web:
+            with pytest.raises(MapFetchError) as refused:
+                fetch("https://maps.example.net/aya.jsonld")
+            requested = len(web.calls)
+
+        assert refused.value.reason == "refused"
+        assert refused.value.upstream is False
+        assert requested == 0
 
 
 class TestTheDefaultHelpers:

@@ -430,6 +430,104 @@ class TestAMapFromAWebAddress:
         }
 
 
+class TestWhereAMapMayBeReadFrom:
+    """Flyover fetches the address itself, so it reads only the sites the
+    installation lists, and never one on a private network or this machine.
+    Each test's web has nothing registered but what it names: a request to
+    anything else fails the test."""
+
+    def test_a_site_the_installation_does_not_list_is_not_requested(
+        self, client, name_service
+    ):
+        with responses.RequestsMock() as web:
+            response = client.post(
+                "/api/v1/project/fetch-map",
+                json={"url": "https://maps.example.net/aya.jsonld"},
+            )
+            requested = len(web.calls)
+
+        assert response.status_code == 400
+        error = response.get_json()["error"]
+        assert "maps.example.net is not one of them" in error
+        assert "add maps.example.net to FLYOVER_ALLOWED_MAP_HOSTS" in error
+        assert requested == 0
+        assert name_service.lookups == []
+
+    @pytest.mark.parametrize(
+        "url",
+        [
+            "http://localhost:7200/repositories/userRepo/statements",
+            "http://127.0.0.1:5000/api/v1/project",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://rdf-store:7200/rest/repositories",
+        ],
+    )
+    def test_this_machine_and_its_network_are_not_requested(self, client, url):
+        with responses.RequestsMock() as web:
+            response = client.post("/api/v1/project/fetch-map", json={"url": url})
+            requested = len(web.calls)
+
+        assert response.status_code == 400
+        assert requested == 0
+
+    def test_a_listed_site_whose_name_leads_to_a_private_address_is_not_requested(
+        self, client, name_service
+    ):
+        name_service.addresses["codeberg.org"] = "10.0.0.7"
+
+        with responses.RequestsMock() as web:
+            response = client.post(
+                "/api/v1/project/fetch-map",
+                json={"url": "https://codeberg.org/o/r/raw/branch/main/aya.jsonld"},
+            )
+            requested = len(web.calls)
+
+        assert response.status_code == 400
+        assert response.get_json()["error"].startswith(
+            "codeberg.org is on a private network, which Flyover does not read "
+            "maps from."
+        )
+        assert requested == 0
+        assert name_service.lookups == ["codeberg.org"]
+
+    def test_a_listed_site_that_sends_flyover_elsewhere_is_not_followed(self, client):
+        url = "https://codeberg.org/o/r/raw/branch/main/aya.jsonld"
+        with responses.RequestsMock() as web:
+            web.get(
+                url,
+                status=302,
+                headers={"Location": "http://169.254.169.254/latest/meta-data/"},
+            )
+            response = client.post("/api/v1/project/fetch-map", json={"url": url})
+            requested = [call.request.url for call in web.calls]
+
+        assert response.status_code == 400
+        assert response.get_json()["error"].startswith(
+            "That address sends Flyover on to http://169.254.169.254/latest/meta-data/."
+        )
+        assert requested == [url]
+
+    def test_an_installation_reads_its_own_site_once_it_lists_it(
+        self, tmp_path, rdf_store, name_service
+    ):
+        name_service.addresses["git.hospital.example"] = "10.20.0.4"
+        url = "https://git.hospital.example/o/r/raw/branch/main/aya.jsonld"
+        mapping = _project_map("http://localhost:7200/repositories/userRepo")
+        own = build_app(
+            tmp_path / "own",
+            rdf_store,
+            allowed_map_hosts=("git.hospital.example",),
+            allow_private_map_hosts=True,
+        ).test_client()
+
+        with responses.RequestsMock() as web:
+            web.get(url, json=mapping)
+            response = own.post("/api/v1/project/fetch-map", json={"url": url})
+
+        assert response.status_code == 200
+        assert response.get_json()["mapping"] == mapping
+
+
 # ---------------------------------------------------------------------------
 # Starting the local store once a user chooses it
 # ---------------------------------------------------------------------------

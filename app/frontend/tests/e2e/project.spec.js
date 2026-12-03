@@ -456,17 +456,32 @@ test.describe('Projects', () => {
     expect(server.project).toBe(null)
   })
 
-  test('a map that cannot be fetched from a web address says why', async ({ page }) => {
+  test('a web address on a site the installation does not allow is not read, and says why', async ({
+    page,
+  }) => {
     await page.goto('/rdf')
     const dialog = picker(page)
 
     await dialog.getByRole('button', { name: /^Open a project/ }).click()
+    await expect(dialog.locator('#project-map-url-help')).toContainText(
+      'Bitbucket, Codeberg, GitHub, GitLab or SourceHut'
+    )
+
+    // Flyover's own store, as a map's address: the server would be the one
+    // to fetch it, so it reads only the sites on the installation's list.
+    await dialog.locator('#project-map-url').fill('http://rdf-store:7200/rest/repositories')
+    await dialog.getByRole('button', { name: 'Load' }).click()
+    const errors = dialog.locator('.project-picker-errors')
+    await expect(errors).toContainText(
+      'Flyover reads maps from web addresses only on the sites this installation allows'
+    )
+    await expect(errors).toContainText('rdf-store is not one of them')
+    await expect(errors).toContainText('add rdf-store to FLYOVER_ALLOWED_MAP_HOSTS')
+
+    // Nor this machine itself.
     await dialog.locator('#project-map-url').fill('http://localhost:5000/static/no-such-map.jsonld')
     await dialog.getByRole('button', { name: 'Load' }).click()
-
-    await expect(dialog.locator('.project-picker-errors')).toContainText(
-      'The address answered with HTTP 404.'
-    )
+    await expect(errors).toContainText('localhost is not one of them')
     await expect(statusBar(page)).toContainText('No project')
   })
 })

@@ -4,8 +4,8 @@ Test doubles and app wiring for the cross-layer integration tests (issue #108).
 Every integration test drives a real Flask app whose internal wiring is the
 production wiring: controllers call services, services call the repository,
 the query builder, the loaders and the validators. Nothing inside
-``data_descriptor`` is mocked. Only the two process boundaries are faked, and
-both are faked where the real thing would leave the process:
+``data_descriptor`` is mocked. Only the process boundaries are faked, and
+each is faked where the real thing would leave the process:
 
 - the RDF store is served by :class:`FakeRdfStore`, which answers SPARQL
   requests at the ``requests`` library level through ``responses``. It is
@@ -14,7 +14,9 @@ both are faked where the real thing would leave the process:
   coupled to GraphDB or RDF4J (see issue #101);
 - the ``curl`` binary the ingest service shells out to for graph uploads is
   replaced by a script on ``PATH`` that records its arguments
-  (:class:`FakeCurl`).
+  (:class:`FakeCurl`);
+- the name service a map's web address is looked up at answers from
+  :class:`FakeNameService`.
 
 The triplifier package (``pythonTool``) is a real dependency and runs for
 real: the ingest tests triplify a CSV into a temporary directory.
@@ -35,6 +37,7 @@ import io
 import json
 import os
 import re
+import socket
 import sys
 import threading
 from collections import Counter
@@ -467,6 +470,33 @@ class SparqlStore(FakeRdfStore):
                     result.serialize(format="csv").decode("utf-8"),
                 )
         return 400, {"Content-Type": "text/plain"}, "store: unsupported request"
+
+
+# ---------------------------------------------------------------------------
+# Fake name service (the boundary a map's web address is looked up at)
+# ---------------------------------------------------------------------------
+
+
+class FakeNameService:
+    """The name service behind ``socket.getaddrinfo``.
+
+    Before Flyover reads a map from a web address it looks the host up, to
+    refuse one on a private network (``services/map_sources.py``). No test
+    asks a real name service: here every name has a public address, unless
+    a test gives it another one. The names asked for are recorded.
+    """
+
+    PUBLIC_ADDRESS = "93.184.216.34"
+
+    def __init__(self) -> None:
+        self.addresses: Dict[str, str] = {}
+        self.lookups: List[str] = []
+
+    def getaddrinfo(self, host: str, port: Any, *args: Any, **kwargs: Any) -> list:
+        self.lookups.append(host)
+        address = self.addresses.get(host, self.PUBLIC_ADDRESS)
+        family = socket.AF_INET6 if ":" in address else socket.AF_INET
+        return [(family, socket.SOCK_STREAM, 6, "", (address, port or 0))]
 
 
 # ---------------------------------------------------------------------------
