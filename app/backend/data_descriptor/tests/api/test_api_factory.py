@@ -434,4 +434,4 @@ class TestTheGunicornEntryPoint:
         assert built["compress"] is True
         assert "/api/v1/suggestions/status" in built["routes"]
         assert "/<path:subpath>" in built["routes"]
-        assert len(built["routes"]) == 45
+        assert len(built["routes"]) == 52
