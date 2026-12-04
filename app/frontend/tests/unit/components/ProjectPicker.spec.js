@@ -477,6 +477,14 @@ describe('ProjectPicker', () => {
 
       const field = wrapper.find('#project-map-url')
       const help = wrapper.find(`#${field.attributes('aria-describedby')}`)
+      // Each sentence on a line of its own.
+      const lines = help.findAll('.project-picker-help-line')
+      expect(lines.map((line) => line.text().replace(/\s+/g, ' '))).toEqual([
+        "The file's own address, its page on Bitbucket, Codeberg, GitHub, GitLab or " +
+          'SourceHut, or its Zenodo record or DOI.',
+        'Other sites work once whoever installed Flyover allows them.',
+      ])
+      // Read out in one go, the sentences still apart.
       expect(help.text().replace(/\s+/g, ' ')).toBe(
         "The file's own address, its page on Bitbucket, Codeberg, GitHub, GitLab or " +
           'SourceHut, or its Zenodo record or DOI. Other sites work once whoever installed ' +

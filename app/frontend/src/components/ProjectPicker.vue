@@ -595,9 +595,14 @@ function back() {
                 id="project-map-url-help"
                 class="form-text text-muted"
               >
-                The file's own address, its page on Bitbucket, Codeberg, GitHub, GitLab or
-                SourceHut, or its Zenodo record or DOI. Other sites work once whoever installed
-                Flyover allows them.
+                <!-- Each sentence on a line of its own, a little apart. -->
+                <span class="project-picker-help-line">
+                  The file's own address, its page on Bitbucket, Codeberg, GitHub, GitLab or
+                  SourceHut, or its Zenodo record or DOI.
+                </span>
+                <span class="project-picker-help-line">
+                  Other sites work once whoever installed Flyover allows them.
+                </span>
               </small>
             </form>
 
@@ -1056,6 +1061,15 @@ function back() {
 
 .project-picker-choice-name {
   overflow-wrap: anywhere;
+}
+
+/* The lines of a field's help: each on a line of its own, a little apart. */
+.project-picker-help-line {
+  display: block;
+}
+
+.project-picker-help-line + .project-picker-help-line {
+  margin-top: 0.25rem;
 }
 
 .project-picker-question {
