@@ -3,26 +3,33 @@
 # Bash, where Docker Desktop's `docker` is at hand).
 #
 #   ./flyover.sh                 start Flyover (the same as `start`)
-#   ./flyover.sh start           create every container, then start Flyover;
+#   ./flyover.sh start           start Flyover and its RDF store;
+#       --store NAME             the RDF store to run beside Flyover: graphdb,
+#                                qlever or rdf4j; or none, for Flyover alone
 #       --build                  rebuild the images built here first
 #       --pull always            fetch the newest published images first
 #   ./flyover.sh stop            stop Flyover; the RDF store keeps running
-#       --all                    stop the RDF store too: it then stays off
-#                                until you click Start in Flyover
+#       --store                  stop the RDF store instead; Flyover keeps running
+#       --all                    stop both
 #   ./flyover.sh status          which containers run, and where the store stands
 #
-# Flyover starts the RDF store itself once you choose to work on it, in the
-# pop-up that asks for the project as you enter the RDF workflow, but it can
-# only start a store container that exists.
-# `start` therefore creates every container (without starting the store)
-# before it starts Flyover, so a `docker compose down` never leaves Flyover
-# without a store to start. It never recreates or stops a container that
-# exists, so a store other tools use keeps running, and a store stopped on
-# purpose (by `stop --all`, say) stays off until you click Start in Flyover's
-# status bar.
+# Flyover starts and stops no store itself. The RDF workflow works on a store
+# that runs beside Flyover, started here, or on one elsewhere that
+# FLYOVER_RDF_STORE_URL names. Which store runs beside it is the stack's
+# Compose profile: GraphDB unless COMPOSE_PROFILES (see .env) or --store says
+# otherwise. `--store none` starts Flyover alone, for an installation that
+# has no use for an RDF store or has one elsewhere; a later `start` without
+# it adds the store, and `stop --store` takes it away again, while Flyover
+# keeps running.
+#
+# `start` never recreates or stops a store's container that exists, so a
+# store other tools use keeps running; its data is kept under stores/rdf/.
 set -eu
 
 FLYOVER_URL="${FLYOVER_URL:-http://localhost:5000}"
+# The container every store answers to, whichever one runs (see
+# stores/rdf/compose.yml): an installation holds one store at a time.
+STORE_CONTAINER="rdf-store"
 
 cd "$(dirname "$0")"
 
@@ -37,10 +44,13 @@ fail() {
 
 usage() {
   cat <<'EOF'
-Usage: ./flyover.sh [start [--build] [--pull always|missing|never] | stop [--all] | status]
+Usage: ./flyover.sh [start [--store NAME] [--build] [--pull always|missing|never]
+                    | stop [--store | --all] | status]
 
-  start    create every container, then start Flyover (the default)
-  stop     stop Flyover; with --all, the RDF store too
+  start    start Flyover and its RDF store (the default)
+           --store NAME   the store to run: graphdb, qlever or rdf4j;
+                          or none, for Flyover alone
+  stop     stop Flyover; with --store the RDF store instead, with --all both
   status   which containers run, and where Flyover's store stands
 
 On Windows, run it in WSL2 or Git Bash.
@@ -70,6 +80,38 @@ have_curl() {
   command -v curl >/dev/null 2>&1
 }
 
+# The stores this stack can run: its Compose profiles, one per line.
+stores() {
+  docker compose config --profiles
+}
+
+# The same, as a sentence reads them: "graphdb, qlever, rdf4j".
+stores_listed() {
+  stores | paste -s -d , - | sed 's/,/, /g'
+}
+
+# The services of the store the profile in use selects, one per line; none
+# when the stack runs Flyover alone.
+store_services() {
+  docker compose config --services | grep -v -x flyover || true
+}
+
+# Every store's services count from here on, whichever profile is in use:
+# for stopping and listing what an earlier `start --store` left running.
+every_store() {
+  COMPOSE_PROFILES=$(stores | paste -s -d , -)
+  export COMPOSE_PROFILES
+}
+
+# The store whose container exists, when it is not the one the profile in
+# use selects: its service's name, else nothing.
+other_store() {
+  have=$(docker inspect -f '{{ index .Config.Labels "com.docker.compose.service" }}' \
+    "$STORE_CONTAINER" 2>/dev/null) || return 0
+  [ -n "$have" ] || return 0
+  store_services | grep -q -x -- "$have" || printf '%s\n' "$have"
+}
+
 # Where Flyover says its store stands: state, then reason, one per line.
 store_status() {
   answer=$(curl -fsS "$FLYOVER_URL/api/v1/project/store-status" 2>/dev/null) || return 1
@@ -87,10 +129,9 @@ describe_store() {
   state=$(printf '%s\n' "$lines" | sed -n 1p)
   reason=$(printf '%s\n' "$lines" | sed -n 2p)
   case "$state" in
-    waiting) say "Enter the RDF workflow there and choose a project, or continue without one: Flyover then starts the RDF store." ;;
-    starting) say "Flyover is starting the RDF store for what you chose; it takes a minute." ;;
+    waiting) say "Enter the RDF workflow there and choose a project, or continue without one: Flyover then says whether the store answers." ;;
     reachable) say "The RDF store answers." ;;
-    stopped) say "The RDF store was stopped: start it from Flyover's status bar, or with: docker start rdf-store" ;;
+    none) say "The work in Flyover uses no database." ;;
     *) say "The RDF store: ${reason:-$state}" ;;
   esac
 }
@@ -114,6 +155,7 @@ wait_for_flyover() {
 start() {
   build=""
   pull=""
+  store=""
   while [ $# -gt 0 ]; do
     case "$1" in
       --build) build="--build" ;;
@@ -123,47 +165,88 @@ start() {
         shift
         ;;
       --pull=*) pull="$1" ;;
+      --store)
+        [ $# -ge 2 ] || fail "--store needs a name (see ./flyover.sh --help)"
+        store="$2"
+        shift
+        ;;
+      --store=*) store="${1#--store=}" ;;
       *) fail "start does not know $1 (see ./flyover.sh --help)" ;;
     esac
     shift
   done
   need_docker
-  # Every container, the stores' too, none of them started; the ones that
-  # exist stay exactly as they are.
+  case "$store" in
+    "") ;; # the one COMPOSE_PROFILES names: GraphDB, unless set otherwise
+    none)
+      COMPOSE_PROFILES=""
+      export COMPOSE_PROFILES
+      ;;
+    *)
+      stores | grep -q -x -- "$store" ||
+        fail "there is no store named $store: choose $(stores_listed), or none"
+      COMPOSE_PROFILES="$store"
+      export COMPOSE_PROFILES
+      ;;
+  esac
+  services=$(store_services)
+  if [ -n "$services" ]; then
+    other=$(other_store)
+    [ -z "$other" ] ||
+      fail "this installation already has another RDF store (${other#rdf-store-}), and it holds one at a time. Take that one down first, with: COMPOSE_PROFILES=${other#rdf-store-} docker compose down (its data stays under stores/rdf/)."
+  fi
+  # Every container of this profile; the ones that exist stay as they are.
   # shellcheck disable=SC2086 # empty options must vanish
   docker compose create --no-recreate $build $pull
-  # Flyover and its store launcher.
+  # Flyover, anew when its image or its settings changed.
   # shellcheck disable=SC2086
   docker compose up -d $build $pull flyover
+  # The store, as it is.
+  [ -z "$services" ] || docker compose start
   wait_for_flyover
   say "Flyover runs at $FLYOVER_URL"
-  describe_store
+  if [ -n "$services" ]; then
+    say "Its RDF store runs beside it; a store that just started may need a minute before it answers."
+  else
+    say "No RDF store was started. The RDF workflow needs one: here (./flyover.sh start), or elsewhere (FLYOVER_RDF_STORE_URL)."
+  fi
 }
 
 stop() {
-  all=""
+  what="flyover"
   while [ $# -gt 0 ]; do
     case "$1" in
-      --all) all="yes" ;;
+      --all) what="all" ;;
+      --store) what="store" ;;
       *) fail "stop does not know $1 (see ./flyover.sh --help)" ;;
     esac
     shift
   done
   need_docker
-  if [ -n "$all" ]; then
-    # `stop` keeps the containers, so Flyover can start the store again.
-    docker compose stop
-    say "Flyover and the RDF store have stopped. The store stays off until you click"
-    say "Start in Flyover's status bar (or run: docker start rdf-store)."
-  else
-    docker compose stop flyover store-launcher
-    say "Flyover has stopped; the RDF store keeps running for anything else that uses it."
-    say "To stop it too: ./flyover.sh stop --all"
-  fi
+  case "$what" in
+    all)
+      every_store
+      # `stop` keeps the containers and their data.
+      docker compose stop
+      say "Flyover and the RDF store have stopped. Start them again with: ./flyover.sh start"
+      ;;
+    store)
+      every_store
+      # shellcheck disable=SC2046 # one word per service
+      docker compose stop $(store_services)
+      say "The RDF store has stopped; Flyover keeps running. Start the store again with: ./flyover.sh start"
+      ;;
+    *)
+      docker compose stop flyover
+      say "Flyover has stopped; the RDF store keeps running for anything else that uses it."
+      say "To stop it too: ./flyover.sh stop --all"
+      ;;
+  esac
 }
 
 status() {
   need_docker
+  every_store
   docker compose ps -a
   say ""
   describe_store

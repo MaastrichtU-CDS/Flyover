@@ -4,8 +4,8 @@ import { createPinia, setActivePinia } from 'pinia'
 import { nextTick, reactive } from 'vue'
 
 // A page that needs the store waits for it in its place: while nobody has
-// chosen what to work on, while the store starts, and until the first
-// answer. Once open, a page stays open; the next one waits again.
+// chosen what to work on, and until the first answer. Once open, a page
+// stays open; the next one waits again.
 
 const route = reactive({ path: '/describe', meta: { needsStore: true } })
 
@@ -36,6 +36,9 @@ function detail(wrapper) {
 describe('StoreWait', () => {
   beforeEach(() => {
     setActivePinia(createPinia())
+    // A step of the RDF workflow, as the route table has it.
+    route.path = '/describe'
+    route.meta = { workflow: 'rdf', needsStore: true }
   })
 
   it('says Flyover waits for a project choice, without dots', () => {
@@ -47,13 +50,13 @@ describe('StoreWait', () => {
     expect(wrapper.attributes('role')).toBe('status')
   })
 
-  it('says the store starts, with the dots counting up out of screen readers', async () => {
+  it('says Flyover connects to the store, with the dots counting up out of screen readers', async () => {
     vi.useFakeTimers()
     try {
-      const wrapper = mount(StoreWait, { props: { reason: 'starting' } })
+      const wrapper = mount(StoreWait, { props: { reason: 'connecting' } })
 
-      expect(title(wrapper)).toBe('Starting the RDF store.')
-      expect(detail(wrapper)).toBe('This can take a minute. The page opens once the store answers.')
+      expect(title(wrapper)).toBe('Connecting to the RDF store.')
+      expect(detail(wrapper)).toBe('')
       await vi.advanceTimersByTimeAsync(800)
       expect(wrapper.find('.store-wait-dots').text()).toBe('...')
       expect(wrapper.find('.store-wait-dots').attributes('aria-hidden')).toBe('true')
@@ -62,25 +65,18 @@ describe('StoreWait', () => {
     }
   })
 
-  it('says Flyover connects to the store', () => {
-    const wrapper = mount(StoreWait, { props: { reason: 'connecting' } })
-
-    expect(title(wrapper)).toBe('Connecting to the RDF store.')
-    expect(detail(wrapper)).toBe('')
-    expect(wrapper.find('button').exists()).toBe(false)
+  it('offers nothing to click: Flyover starts no store', () => {
+    for (const reason of ['waiting', 'connecting']) {
+      expect(mount(StoreWait, { props: { reason } }).find('button').exists()).toBe(false)
+    }
   })
 
-  it('offers to start a store someone stopped', async () => {
-    const project = useProjectStore()
-    const start = vi.spyOn(project, 'startStore').mockResolvedValue()
-    const wrapper = mount(StoreWait, { props: { reason: 'stopped' } })
+  it("names the store of the workflow whose page waits, as the workflow list does", () => {
+    route.meta = { workflow: 'omop', needsStore: true }
 
-    expect(title(wrapper)).toBe('The RDF store is not running')
-    expect(detail(wrapper)).toBe(
-      'It was stopped, and Flyover leaves a stopped store alone. Start it to open this page.'
-    )
-    await wrapper.get('button').trigger('click')
-    expect(start).toHaveBeenCalledOnce()
+    const connecting = mount(StoreWait, { props: { reason: 'connecting' } })
+
+    expect(title(connecting)).toMatch(/^Connecting to the OMOP database/)
   })
 })
 
@@ -120,16 +116,16 @@ describe('useStoreGate', () => {
     expect(wrapper.text()).toBe('waiting')
   })
 
-  it('keeps a store page waiting until someone chooses and the store has started', async () => {
+  it('keeps a store page waiting until someone chooses and the store has answered', async () => {
     project.picker = { open: true, mode: 'enter' }
     state('reachable')
     const wrapper = mount(Harness)
     expect(wrapper.text()).toBe('waiting')
 
     project.picker = { open: false, mode: 'enter' }
-    state('starting')
+    state('unknown')
     await nextTick()
-    expect(wrapper.text()).toBe('starting')
+    expect(wrapper.text()).toBe('connecting')
 
     state('reachable')
     await nextTick()
@@ -169,34 +165,24 @@ describe('useStoreGate', () => {
     expect(mount(TroubleHarness).text()).toBe('|No answer.')
   })
 
-  it('holds a page while someone has stopped the store', async () => {
-    state('stopped')
-    const wrapper = mount(Harness)
-    expect(wrapper.text()).toBe('stopped')
-
-    state('starting')
-    await nextTick()
-    expect(wrapper.text()).toBe('starting')
-  })
-
-  it('keeps an open page open when the store starts again, and the next page waits', async () => {
+  it('keeps an open page open when the server forgets the choice, and the next page waits', async () => {
     state('reachable')
     const wrapper = mount(Harness)
 
-    state('starting')
+    state('waiting')
     await nextTick()
     expect(wrapper.text()).toBe('')
 
     route.path = '/annotate'
     await nextTick()
-    expect(wrapper.text()).toBe('starting')
+    expect(wrapper.text()).toBe('waiting')
   })
 
   it('holds a page of the workflow that works without the store until the tab chose', async () => {
     route.path = '/share/mock'
     route.meta = { workflow: 'rdf' }
     project.ready = false
-    state('starting')
+    state('unknown')
     const wrapper = mount(Harness)
     // A link led here: the pop-up asks, and the page waits for the answer.
     expect(wrapper.text()).toBe('waiting')
@@ -212,7 +198,7 @@ describe('useStoreGate', () => {
     route.meta = { workflow: 'rdf' }
     project.workflow = 'rdf'
     project.ready = false
-    state('stopped')
+    state('unknown')
 
     expect(mount(Harness).text()).toBe('')
   })
@@ -221,7 +207,7 @@ describe('useStoreGate', () => {
     route.path = '/'
     route.meta = {}
     project.picker = { open: true, mode: 'enter', target: '/rdf' }
-    state('starting')
+    state('unknown')
 
     expect(mount(Harness).text()).toBe('')
   })

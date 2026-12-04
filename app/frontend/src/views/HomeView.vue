@@ -3,11 +3,34 @@
 // project's JSON-LD here first, and then goes on to the workflow's own
 // landing page (RdfLandingView); see useWorkflowEntry. OMOP and CSV are
 // under development, and say so.
+//
+// A user who comes back here left work in a workflow. Its tile says so in a
+// mark that shows above it, as a card behind the tile, with the project
+// this browser remembers for it; the status bar says what is still loaded
+// (see ProjectStatusBar).
+import { computed } from 'vue'
+import { storeToRefs } from 'pinia'
 import { useWorkflowEntry } from '@/composables/useWorkflowEntry'
+import { projectName, projectVersion } from '@/lib/project'
 import { WORKFLOWS, workflowById } from '@/lib/workflows'
+import { useProjectStore } from '@/stores/project'
 
 const { enter } = useWorkflowEntry()
 const rdf = workflowById('rdf')
+
+const { resumeWorkflow, resumeProject } = storeToRefs(useProjectStore())
+// The workflow last used, when it is one that is built.
+const lastUsed = computed(() => {
+  const found = workflowById(resumeWorkflow.value)
+  return found?.available ? found.id : null
+})
+const lastUsedProject = computed(() =>
+  resumeProject.value
+    ? [projectName(resumeProject.value), projectVersion(resumeProject.value)]
+        .filter(Boolean)
+        .join(' · ')
+    : ''
+)
 </script>
 
 <template>
@@ -26,16 +49,34 @@ const rdf = workflowById('rdf')
       <div
         v-for="workflow in WORKFLOWS"
         :key="workflow.id"
-        class="col-xl-4 col-lg-4 col-md-6 mb-4"
+        class="col-xl-4 col-lg-4 col-md-6 mb-4 workflow-column"
       >
         <div
           :id="`${workflow.id}-card`"
           class="workflow-card"
+          :class="{ 'is-last-used': workflow.id === lastUsed }"
           role="button"
           tabindex="0"
           @click="enter(workflow)"
           @keyup.enter="enter(workflow)"
         >
+          <!-- Behind the tile of the workflow last used, showing above it,
+               and part of it: it moves with the tile and opens the workflow
+               as the tile does. It takes no room, so the tiles stay where
+               they are. -->
+          <p
+            v-if="workflow.id === lastUsed"
+            :id="`${workflow.id}-last-used`"
+            class="workflow-last-used"
+          >
+            <i
+              class="fas fa-clock-rotate-left"
+              aria-hidden="true"
+            />
+            Last used<template v-if="lastUsedProject">
+              · {{ lastUsedProject }}
+            </template>
+          </p>
           <span
             v-if="!workflow.available"
             class="badge workflow-badge"
@@ -137,9 +178,65 @@ const rdf = workflowById('rdf')
   background-image: url('/static/image-flyover.svg');
 }
 
+/* The rounding of a tile's corners, which the mark behind it takes up. */
 .workflow-card {
+  --tile-rounding: 15px;
+
   position: relative;
+  border-radius: var(--tile-rounding);
   cursor: pointer;
+}
+
+/* The mark of the workflow last used: a card behind its tile, in a dotted
+   line, as wide as the tile and with its rounding. It shows above the tile
+   and reaches down behind the tile's rounded corners, so its sides run
+   into the tile's. It is the tile's own, so it lifts with the tile on
+   hover. */
+.workflow-last-used {
+  position: absolute;
+  right: 0;
+  bottom: calc(100% - var(--tile-rounding));
+  left: 0;
+  z-index: -2;
+  margin: 0;
+  padding: 0.3rem 1rem calc(var(--tile-rounding) + 0.3rem);
+  overflow: hidden;
+  border: 2px dotted rgba(118, 75, 162, 0.55);
+  border-bottom: 0;
+  border-radius: var(--tile-rounding) var(--tile-rounding) 0 0;
+  background: #f4f1f8;
+  color: #495057;
+  font-size: 0.75rem;
+  line-height: 1.2;
+  text-align: center;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* The tile lies over its mark, and its shade falls on it. A tile's own
+   background and shade lie under everything in the tile, the mark too, so
+   the tile draws its top once more over the mark (::before), background
+   and shade as they are at that moment. Only the strip the mark lies
+   behind (the clip, which ends a little under the mark so that no seam
+   shows between them): anywhere else the shade would be laid twice. The
+   mark is not see-through, so there the shade under it does not show. */
+.workflow-card.is-last-used {
+  isolation: isolate;
+}
+
+.workflow-card.is-last-used::before {
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  border-radius: inherit;
+  background: inherit;
+  box-shadow: inherit;
+  clip-path: inset(-3rem 0 calc(100% - 2 * var(--tile-rounding)) 0);
+  content: '';
+}
+
+.workflow-last-used i {
+  margin-right: 0.15rem;
 }
 
 /* The old stylesheet gives every icon a right margin, which pushes it off
@@ -155,7 +252,7 @@ const rdf = workflowById('rdf')
   object-fit: contain;
 }
 
-/* A logo whose owner allows other colours (W3C's cube), turned white. */
+/* A drawing in black (RDF's knowledge graph), turned white. */
 .workflow-logo.is-whitened {
   filter: brightness(0) invert(1);
 }

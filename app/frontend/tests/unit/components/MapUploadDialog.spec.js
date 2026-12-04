@@ -27,13 +27,26 @@ const CONFIGURED = {
   url: 'http://rdf-store:7200/repositories/userRepo',
   source: 'configured',
   note: '',
+  external: false,
 }
+// A project's own repository on the configured store's server.
 const AYA_STORE = {
+  kind: 'rdf-store',
+  repository: 'aya',
+  url: 'http://rdf-store:7200/repositories/aya',
+  source: 'project',
+  note: '',
+  external: false,
+}
+// A store on another server, which the installation allows: work on it
+// sends the data there.
+const ELSEWHERE = {
   kind: 'rdf-store',
   repository: 'aya',
   url: 'https://store.example.org/repositories/aya',
   source: 'project',
   note: '',
+  external: true,
 }
 
 function question(kind, extra = {}) {
@@ -73,6 +86,8 @@ describe('MapUploadDialog', () => {
 
   beforeEach(() => {
     setActivePinia(createPinia())
+    // The workflow a test entered lasts for the tab: start outside every one.
+    sessionStorage.clear()
   })
 
   afterEach(() => {
@@ -131,7 +146,8 @@ describe('MapUploadDialog', () => {
     expect(text).toContain(
       "the standard RDF flow on Flyover's configured RDF store (repository userRepo)"
     )
-    expect(text).toContain('repository aya · https://store.example.org/repositories/aya')
+    expect(text).toContain('repository aya · http://rdf-store:7200/repositories/aya')
+    expect(wrapper.find('.external-store-warning').exists()).toBe(false)
     expect(button(wrapper, 'Download the current map')).toBeUndefined()
 
     await button(wrapper, 'Open as the project').trigger('click')
@@ -179,6 +195,15 @@ describe('MapUploadDialog', () => {
     expect(answers).toEqual(['open'])
   })
 
+  it("names the tab's workflow and its store, as the workflow list does", () => {
+    // Only RDF is built; nothing in the question's words is RDF's own.
+    useProjectStore().enterWorkflow('omop')
+    ;({ wrapper } = setUp(question('other-store')))
+
+    expect(wrapper.find('#upload-question-title').text()).toBe('Switch to another OMOP database?')
+    expect(wrapper.text()).toContain('Its OMOP database: repository aya')
+  })
+
   it('asks before replacing a working copy with describe answers in it', () => {
     ;({ wrapper } = setUp(question('same-project')))
 
@@ -188,6 +213,59 @@ describe('MapUploadDialog', () => {
     expect(button(wrapper, 'Replace the working copy')).toBeTruthy()
     expect(button(wrapper, 'Keep the current copy')).toBeTruthy()
   })
+
+  describe('a map that names a store on another server', () => {
+    // Opening it sends the data there: the question says so, whatever else
+    // it asks.
+    it.each(['no-project', 'other-project', 'other-store'])(
+      'says where the data would go (%s)',
+      (kind) => {
+        ;({ wrapper } = setUp(question(kind, { store: ELSEWHERE }), { open: kind !== 'no-project' }))
+
+        const warning = wrapper.find('.external-store-warning')
+        expect(warning.attributes('role')).toBe('alert')
+        expect(warning.text().replace(/\s+/g, ' ')).toContain(
+          'This RDF store is on another server: store.example.org'
+        )
+        expect(warning.text().replace(/\s+/g, ' ')).toContain(
+          "are sent to store.example.org, not to Flyover's configured RDF store"
+        )
+      }
+    )
+
+    it('still leaves the choice to keep going without it', async () => {
+      let answers
+      ;({ wrapper, answers } = setUp(question('no-project', { store: ELSEWHERE }), { open: false }))
+
+      await button(wrapper, 'Keep going without a project').trigger('click')
+
+      expect(answers).toEqual(['keep'])
+    })
+
+    it("says nothing for the open project's own map, which stays on its store", () => {
+      ;({ wrapper } = setUp(question('same-project', { store: ELSEWHERE })))
+
+      expect(wrapper.find('.external-store-warning').exists()).toBe(false)
+    })
+
+    it('says nothing for a map for another workflow, which is not opened', () => {
+      ;({ wrapper } = setUp({
+        ...question('other-standard', { store: ELSEWHERE }),
+        standard: 'omop',
+      }))
+
+      expect(wrapper.find('.external-store-warning').exists()).toBe(false)
+    })
+  })
+
+  it.each(['no-project', 'other-project', 'other-store'])(
+    'says nothing of another server for a store on the configured one (%s)',
+    (kind) => {
+      ;({ wrapper } = setUp(question(kind), { open: kind !== 'no-project' }))
+
+      expect(wrapper.find('.external-store-warning').exists()).toBe(false)
+    }
+  )
 
   it('keeps what is open on Escape or a click beside it', async () => {
     let answers

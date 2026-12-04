@@ -32,9 +32,8 @@ RDF = frozenset(
         "test_services.py",
         "test_share_service.py",
         "test_store_datasets.py",
-        "test_store_launcher.py",
-        "test_store_lifecycle.py",
         "test_store_selection.py",
+        "test_store_status.py",
         "test_suggestions_contract.py",
         "test_suggestions_pasted_answer.py",
         "test_suggestions_prompt_export.py",
@@ -69,8 +68,10 @@ RDF = frozenset(
 SHARED = frozenset(
     {
         # unit
+        "test_allowed_hosts.py",
         "test_convert_legacy_mapping.py",
         "test_loaders.py",
+        "test_map_sources.py",
         "test_mapping_schema.py",
         "test_mapping_validator.py",
         "test_project_map_fetch.py",

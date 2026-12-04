@@ -1,9 +1,15 @@
 <script setup>
 import { computed, ref } from 'vue'
 import { storeToRefs } from 'pinia'
+import ExternalStoreWarning from '@/components/ExternalStoreWarning.vue'
 import { useModalFocus } from '@/composables/useModalFocus'
 import { useWorkflowEntry } from '@/composables/useWorkflowEntry'
-import { projectName, projectVersion } from '@/lib/project'
+import {
+  DEFAULT_TARGET_STANDARD,
+  isExternalStore,
+  projectName,
+  projectVersion,
+} from '@/lib/project'
 import { workflowById } from '@/lib/workflows'
 import { useProjectStore } from '@/stores/project'
 import { useStatusStore } from '@/stores/status'
@@ -29,20 +35,32 @@ const isOpen = computed(() => Boolean(question.value))
 const kind = computed(() => question.value?.kind)
 const incoming = computed(() => question.value?.check?.project || {})
 const incomingStore = computed(() => question.value?.check?.store || {})
+// Whether opening the map moves the work, and so the data, to a store on
+// another server: every question but the one about the open project's own
+// map on its own store, and the one about a map for another workflow.
+const movesToAnotherServer = computed(
+  () =>
+    ['no-project', 'other-project', 'other-store'].includes(kind.value) &&
+    isExternalStore(incomingStore.value)
+)
 const incomingLabel = computed(() =>
   [projectName(incoming.value), projectVersion(incoming.value)].filter(Boolean).join(' · ')
 )
 const fileName = computed(() => question.value?.fileName || 'This map')
 // For a map for another workflow: that workflow, and the one the tab is in.
 const otherWorkflow = computed(() => workflowById(question.value?.standard) || {})
-const thisWorkflow = computed(() => workflowById(tabWorkflow.value || 'rdf') || {})
+const thisWorkflow = computed(
+  () => workflowById(tabWorkflow.value || DEFAULT_TARGET_STANDARD) || {}
+)
+// The tab's store, as the workflow list names it.
+const storeLabel = computed(() => thisWorkflow.value.storeLabel || 'store')
 
 const title = computed(
   () =>
     ({
       'no-project': `Open ${incomingLabel.value} as a project?`,
       'other-project': `Switch to ${incomingLabel.value}?`,
-      'other-store': 'Switch to another RDF store?',
+      'other-store': `Switch to another ${storeLabel.value}?`,
       'other-standard': `This JSON-LD is for the ${otherWorkflow.value.label} workflow`,
     })[kind.value] || "Replace the project's working copy?"
 )
@@ -125,11 +143,11 @@ async function download() {
           <p>
             <strong>{{ fileName }}</strong> belongs to the project
             <strong>{{ incomingLabel }}</strong>. Open it as the project, and Flyover works
-            on the RDF store its map names.
+            on the {{ storeLabel }} its map names.
           </p>
           <p>
-            Or keep going without a project: the standard RDF flow on Flyover's configured
-            RDF store<template v-if="configuredStore">
+            Or keep going without a project: the standard {{ thisWorkflow.label }} flow on
+            Flyover's configured {{ storeLabel }}<template v-if="configuredStore">
               (repository <strong>{{ configuredStore.repository }}</strong>)
             </template>, with this map, as before.
           </p>
@@ -154,8 +172,8 @@ async function download() {
         </template>
         <template v-else-if="kind === 'other-store'">
           <p>
-            <strong>{{ fileName }}</strong> belongs to the open project, but names another RDF
-            store. Switching moves Flyover to that store, where the data in the current one
+            <strong>{{ fileName }}</strong> belongs to the open project, but names another
+            {{ storeLabel }}. Switching moves Flyover to that store, where the data in the current one
             stays, and replaces the project's working copy.
           </p>
           <p>Keeping the current store sets this upload aside.</p>
@@ -172,10 +190,16 @@ async function download() {
           v-if="kind !== 'other-standard'"
           class="small text-muted upload-question-store"
         >
-          <i class="fas fa-database" /> Its RDF store: repository
+          <i class="fas fa-database" /> Its {{ storeLabel }}: repository
           <strong>{{ incomingStore.repository }}</strong> ·
           <span class="upload-question-url">{{ incomingStore.url }}</span>
         </p>
+
+        <ExternalStoreWarning
+          v-if="movesToAnotherServer"
+          :store="incomingStore"
+          :store-label="storeLabel"
+        />
 
         <div
           v-if="kind !== 'no-project' && kind !== 'other-standard'"

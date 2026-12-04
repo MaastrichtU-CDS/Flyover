@@ -19,3 +19,7 @@ services:
     environment:
       - FLYOVER_RDF_STORE_URL=http://rdf-store:7200
       - FLYOVER_MATERIALIZE_INFERENCES=false
+      # A server a project's map may name beside the stack's own store, so
+      # the e2e specs can meet the question Flyover asks before it sends the
+      # data there. No store answers on it, and none has to.
+      - FLYOVER_ALLOWED_STORE_HOSTS=allowed-store.test

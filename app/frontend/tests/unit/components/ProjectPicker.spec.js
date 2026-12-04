@@ -43,13 +43,26 @@ const CONFIGURED = {
   url: 'http://rdf-store:7200/repositories/userRepo',
   source: 'configured',
   note: '',
+  external: false,
 }
+// A project's own repository on the configured store's server.
 const AYA_STORE = {
   kind: 'rdf-store',
   repository: 'aya',
-  url: 'https://store.example.org/repositories/aya',
+  url: 'http://rdf-store:7200/repositories/aya',
   source: 'project',
   note: '',
+  external: false,
+}
+// A store on another server, which the installation allows: work on it
+// sends the data there.
+const ELSEWHERE = {
+  kind: 'rdf-store',
+  repository: 'aya',
+  url: 'https://store.example.org:7200/repositories/aya',
+  source: 'project',
+  note: '',
+  external: true,
 }
 // Maps that say they target RDF, as maps for the RDF workflow should.
 const AYA = {
@@ -86,12 +99,13 @@ function detailsOf(map, extra = {}) {
 }
 
 // The server: a project or none, a check that accepts every map as a
-// project on the AYA store, a PUT that opens it, a DELETE that closes it.
-function serve({ open = null } = {}) {
+// project on `projectStore` (the AYA store, unless named), a PUT that opens
+// it, a DELETE that closes it.
+function serve({ open = null, projectStore = AYA_STORE } = {}) {
   let current = open
   const answer = () => ({
     project: current,
-    store: current ? AYA_STORE : CONFIGURED,
+    store: current ? projectStore : CONFIGURED,
     configuredStore: CONFIGURED,
   })
   api.get.mockImplementation(async (url) => {
@@ -100,13 +114,10 @@ function serve({ open = null } = {}) {
   })
   api.post.mockImplementation(async (url, body) => {
     if (url === '/api/v1/project/check') {
-      return { data: { valid: true, project: detailsOf(body.mapping), store: AYA_STORE } }
+      return { data: { valid: true, project: detailsOf(body.mapping), store: projectStore } }
     }
     if (url === '/api/v1/project/fetch-map') {
       return { data: { mapping: AYA, fileName: 'aya.jsonld', sourceUrl: body.url } }
-    }
-    if (url === '/api/v1/project/store-start') {
-      return { data: { state: 'starting', reachable: false, reason: '', store: answer().store } }
     }
     throw new Error(url)
   })
@@ -122,13 +133,13 @@ function serve({ open = null } = {}) {
 
 // The project this browser remembers; the server still has it, unless
 // `serverLost` (a restart).
-function holdOpenProject(map = AYA, { serverLost = false } = {}) {
+function holdOpenProject(map = AYA, { serverLost = false, projectStore = AYA_STORE } = {}) {
   rows.set('semantic_map', { key: 'semantic_map', data: structuredClone(map) })
   rows.set('project', {
     key: 'project',
     data: { ...detailsOf(map), token: 't1', loadedFingerprint: fingerprint(map) },
   })
-  serve({ open: serverLost ? null : { ...detailsOf(map), token: 't1' } })
+  serve({ open: serverLost ? null : { ...detailsOf(map), token: 't1' }, projectStore })
 }
 
 // The pop-up, opened as App.vue opens it: 'enter' as the tab enters the RDF
@@ -272,6 +283,16 @@ describe('ProjectPicker', () => {
       )
     })
 
+    it('says what a shared JSON-LD is for, and asks to pick one of the options', async () => {
+      ;({ wrapper } = await mountPicker())
+
+      // What a project is, then what to do, each on a line of its own.
+      expect(wrapper.findAll('.project-picker-intro p').map((line) => line.text())).toEqual([
+        'All sites in a project share one JSON-LD, with a common schema and a part for each site.',
+        'Choose one of the options below; you only need to create a new JSON-LD once per project.',
+      ])
+    })
+
     it('asks for the map once the user chooses to open a project, with a way back', async () => {
       ;({ wrapper } = await mountPicker())
 
@@ -305,7 +326,7 @@ describe('ProjectPicker', () => {
       expect(project.picker.open).toBe(false)
       expect(wrapper.find('[role="dialog"]').exists()).toBe(false)
       expect(project.workflow).toBe('rdf')
-      expect(api.delete).toHaveBeenCalledWith('/api/v1/project')
+      expect(api.delete).toHaveBeenCalledWith('/api/v1/project', { params: { workflow: 'rdf' } })
       expect(router.push).not.toHaveBeenCalled()
       expect(reloadPage).not.toHaveBeenCalled()
       expect(useStatusStore().messages).toEqual([])
@@ -358,8 +379,8 @@ describe('ProjectPicker', () => {
         await wrapper.find('#project-picker-continue').trigger('click')
         await flushPromises()
 
-        // The server keeps its work on the project; its store has to run.
-        expect(api.post).toHaveBeenCalledWith('/api/v1/project/store-start')
+        // The server keeps its work on the project: nothing is sent again.
+        expect(api.post).not.toHaveBeenCalled()
         expect(api.put).not.toHaveBeenCalled()
         expect(project.picker.open).toBe(false)
         expect(project.workflow).toBe('rdf')
@@ -367,6 +388,15 @@ describe('ProjectPicker', () => {
         expect(useStatusStore().messages[0].text).toBe(
           "Flyover now works on the project AYA mapping · v1.0.0, on the RDF store's repository aya."
         )
+      })
+
+      it('offers it only as the tab enters the workflow its map targets', async () => {
+        // An OMOP project (once OMOP opens) is not the RDF workflow's.
+        holdOpenProject(OMOP)
+        ;({ wrapper } = await mountPicker())
+
+        expect(wrapper.find('#project-picker-continue').exists()).toBe(false)
+        expect(wrapper.find('#project-picker-open').exists()).toBe(true)
       })
 
       it('opens it again on a server that lost it, under the same token', async () => {
@@ -447,9 +477,18 @@ describe('ProjectPicker', () => {
 
       const field = wrapper.find('#project-map-url')
       const help = wrapper.find(`#${field.attributes('aria-describedby')}`)
+      // Each sentence on a line of its own.
+      const lines = help.findAll('.project-picker-help-line')
+      expect(lines.map((line) => line.text().replace(/\s+/g, ' '))).toEqual([
+        "The file's own address, its page on Bitbucket, Codeberg, GitHub, GitLab or " +
+          'SourceHut, or its Zenodo record or DOI.',
+        'Other sites work once whoever installed Flyover allows them.',
+      ])
+      // Read out in one go, the sentences still apart.
       expect(help.text().replace(/\s+/g, ' ')).toBe(
-        "The file's own address, its page on Codeberg, GitHub, GitLab or a similar " +
-          'site, or its Zenodo record or DOI.'
+        "The file's own address, its page on Bitbucket, Codeberg, GitHub, GitLab or " +
+          'SourceHut, or its Zenodo record or DOI. Other sites work once whoever installed ' +
+          'Flyover allows them.'
       )
     })
 
@@ -651,6 +690,135 @@ describe('ProjectPicker', () => {
     })
   })
 
+  describe('a map that names a store on another server', () => {
+    // Work on such a store sends the data there: Flyover asks first, also
+    // when nothing in this browser would be replaced.
+    beforeEach(() => {
+      serve({ projectStore: ELSEWHERE })
+    })
+
+    function warning(wrapper) {
+      return wrapper.find('.external-store-warning')
+    }
+
+    it('asks before it opens, naming the server the data goes to', async () => {
+      let project
+      ;({ wrapper, project } = await mountPicker())
+
+      await pick(wrapper, fileOf(AYA))
+
+      expect(wrapper.find('.project-picker-question').text()).toMatch(/Open AYA mapping\s+· v1\.0\.0\s*\?/)
+      expect(warning(wrapper).attributes('role')).toBe('alert')
+      expect(warning(wrapper).text().replace(/\s+/g, ' ')).toBe(
+        'This RDF store is on another server: store.example.org:7200 ' +
+          'With this project open, every step works on that server. The data you ingest, ' +
+          'and what you describe and annotate, are sent to store.example.org:7200, not to ' +
+          "Flyover's configured RDF store. Go on only if you trust that server and where " +
+          'this map came from.'
+      )
+      expect(api.put).not.toHaveBeenCalled()
+      expect(project.project).toBe(null)
+    })
+
+    it('offers nothing to download when no map is replaced', async () => {
+      ;({ wrapper } = await mountPicker())
+
+      await pick(wrapper, fileOf(AYA))
+
+      expect(button(wrapper, 'Download the current map')).toBeUndefined()
+      expect(wrapper.find('.alert-warning').exists()).toBe(false)
+    })
+
+    it('opens the project once the user says so, on the server it named', async () => {
+      let project
+      ;({ wrapper, project } = await mountPicker())
+      await pick(wrapper, fileOf(AYA))
+
+      const open = wrapper.find('#project-picker-confirm-open')
+      expect(open.text()).toBe('Open the project on store.example.org:7200')
+      await open.trigger('click')
+      await flushPromises()
+
+      expect(api.put).toHaveBeenCalledTimes(1)
+      expect(project.name).toBe('AYA mapping')
+      expect(project.store).toEqual(ELSEWHERE)
+    })
+
+    it('opens nothing when the user goes back', async () => {
+      let project
+      ;({ wrapper, project } = await mountPicker())
+      await pick(wrapper, fileOf(AYA))
+
+      await wrapper
+        .findAll('.project-picker-actions button')
+        .find((b) => b.text() === 'Back')
+        .trigger('click')
+
+      expect(warning(wrapper).exists()).toBe(false)
+      expect(wrapper.find('#project-map-url').exists()).toBe(true)
+      expect(api.put).not.toHaveBeenCalled()
+      expect(project.project).toBe(null)
+    })
+
+    it('asks for a map loaded from a web address too', async () => {
+      ;({ wrapper } = await mountPicker())
+      await openStep(wrapper)
+
+      await wrapper.find('#project-map-url').setValue('https://codeberg.org/o/r/raw/aya.jsonld')
+      await wrapper.find('form').trigger('submit')
+      await flushPromises()
+
+      expect(warning(wrapper).exists()).toBe(true)
+      expect(api.put).not.toHaveBeenCalled()
+    })
+
+    it('says so next to what the map replaces, with that map to download', async () => {
+      rows.set('semantic_map', { key: 'semantic_map', data: OTHER, filename: 'other.jsonld' })
+      ;({ wrapper } = await mountPicker())
+
+      await pick(wrapper, fileOf(AYA))
+
+      expect(warning(wrapper).exists()).toBe(true)
+      expect(wrapper.find('.alert-warning').text()).toContain('It replaces the map this browser holds')
+      expect(button(wrapper, 'Download the current map')).toBeTruthy()
+    })
+
+    it('says so when it switches from another project', async () => {
+      holdOpenProject(OTHER)
+      serve({ open: { ...detailsOf(OTHER), token: 't1' }, projectStore: ELSEWHERE })
+      ;({ wrapper } = await mountPicker('switch'))
+
+      await pick(wrapper, fileOf(AYA))
+
+      expect(warning(wrapper).exists()).toBe(true)
+      expect(wrapper.find('.alert-warning').text()).toContain('It replaces the open project')
+    })
+
+    it("does not ask again for the open project's own map on its own store", async () => {
+      holdOpenProject(AYA, { projectStore: ELSEWHERE })
+      let project
+      ;({ wrapper, project } = await mountPicker('switch'))
+
+      await pick(wrapper, fileOf({ ...AYA, name: 'Centre A AYA mapping' }))
+
+      expect(wrapper.find('.project-picker-question').exists()).toBe(false)
+      expect(api.put).toHaveBeenCalled()
+      expect(project.name).toBe('Centre A AYA mapping')
+    })
+  })
+
+  describe('a store on the configured server', () => {
+    it('opens without a question, as nothing leaves for another server', async () => {
+      ;({ wrapper } = await mountPicker())
+
+      await pick(wrapper, fileOf(AYA))
+
+      expect(wrapper.find('.project-picker-question').exists()).toBe(false)
+      expect(wrapper.find('.external-store-warning').exists()).toBe(false)
+      expect(api.put).toHaveBeenCalledTimes(1)
+    })
+  })
+
   describe('a map for another workflow', () => {
     it('opens nothing, says which workflow it is for, and offers to switch', async () => {
       ;({ wrapper } = await mountPicker())
@@ -687,7 +855,7 @@ describe('ProjectPicker', () => {
       route.meta = {}
       const project = useProjectStore()
       await project.init()
-      project.openPicker('enter', { target: '/rdf' })
+      project.openPicker('enter', { workflow: 'rdf', target: '/rdf' })
       wrapper = mount(ProjectPicker, { attachTo: document.body })
       await flushPromises()
 
@@ -698,6 +866,44 @@ describe('ProjectPicker', () => {
       )
       expect(router.push).not.toHaveBeenCalled()
     })
+  })
+
+  it("names the workflow it asks for, and that workflow's store", async () => {
+    // Only RDF is built; nothing in the pop-up's words is RDF's own.
+    route.path = '/'
+    route.meta = {}
+    const project = useProjectStore()
+    await project.init()
+    project.openPicker('enter', { workflow: 'omop', target: '/omop' })
+    wrapper = mount(ProjectPicker, { attachTo: document.body })
+    await flushPromises()
+
+    const standard = wrapper.find('.project-picker-standard .project-picker-option-text')
+    expect(standard.text().replace(/\s+/g, ' ')).toBe(
+      "The standard OMOP flow, on Flyover's configured OMOP database (repository userRepo)"
+    )
+    await wrapper.find('#project-picker-open').trigger('click')
+    expect(wrapper.text()).toContain(
+      "Flyover then works on the OMOP database that the project's map names."
+    )
+  })
+
+  it('makes every choice for the workflow it was opened for', async () => {
+    // Only RDF is built, but nothing in the choice is RDF's own.
+    route.path = '/'
+    route.meta = {}
+    const project = useProjectStore()
+    await project.init()
+    project.openPicker('enter', { workflow: 'csv', target: '/csv' })
+    wrapper = mount(ProjectPicker, { attachTo: document.body })
+    await flushPromises()
+
+    await wrapper.find('#project-picker-without').trigger('click')
+    await flushPromises()
+
+    expect(api.delete).toHaveBeenCalledWith('/api/v1/project', { params: { workflow: 'csv' } })
+    expect(project.workflow).toBe('csv')
+    expect(router.push).toHaveBeenCalledWith('/csv')
   })
 
   it('says it takes a map naming no standard as RDF, once it opened it', async () => {
@@ -720,7 +926,7 @@ describe('ProjectPicker', () => {
       route.meta = {}
       const project = useProjectStore()
       await project.init()
-      project.openPicker('enter', { target: '/rdf' })
+      project.openPicker('enter', { workflow: 'rdf', target: '/rdf' })
       const mounted = mount(ProjectPicker, { attachTo: document.body })
       await flushPromises()
       return { wrapper: mounted, project }
@@ -733,7 +939,7 @@ describe('ProjectPicker', () => {
       await button(wrapper, 'Continue without a project').trigger('click')
       await flushPromises()
 
-      expect(api.delete).toHaveBeenCalledWith('/api/v1/project')
+      expect(api.delete).toHaveBeenCalledWith('/api/v1/project', { params: { workflow: 'rdf' } })
       expect(project.workflow).toBe('rdf')
       expect(project.picker.open).toBe(false)
       expect(router.push).toHaveBeenCalledWith('/rdf')
@@ -758,7 +964,7 @@ describe('ProjectPicker', () => {
       await wrapper.find('#project-picker-continue').trigger('click')
       await flushPromises()
 
-      expect(api.post).toHaveBeenCalledWith('/api/v1/project/store-start')
+      expect(api.put).not.toHaveBeenCalled()
       expect(router.push).toHaveBeenCalledWith('/rdf')
     })
 

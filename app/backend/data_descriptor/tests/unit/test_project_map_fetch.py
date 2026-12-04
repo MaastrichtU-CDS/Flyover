@@ -16,17 +16,40 @@ import responses
 sys.path.insert(0, str(Path(__file__).parent.parent.parent))
 
 from services import project_service  # noqa: E402
+from services.map_sources import COMMON_MAP_HOSTS, MapSources  # noqa: E402
 from services.project_service import (  # noqa: E402
     MAX_FETCHED_MAP_BYTES,
+    MAX_REDIRECTS,
     PRIVATE_HINT,
     RESTRICTED_HINT,
     MapFetchError,
     MapFileChoice,
-    fetch_map,
 )
 
 URL = "https://example.org/projects/aya.jsonld"
 MAP = {"@type": "mapping:DataMapping", "schema": {"name": "AYA"}}
+
+# Every name in these tests has this public address, unless a test says
+# otherwise; nothing is looked up for real.
+PUBLIC_ADDRESS = "93.184.216.34"
+
+
+def sources(hosts=("*",), addresses=None, allow_private=False):
+    """Where maps may be read from: any host unless ``hosts`` says which,
+    with ``addresses`` giving the address of each host that is not public."""
+    addresses = addresses or {}
+    return MapSources(
+        hosts=tuple(hosts),
+        allow_private=allow_private,
+        addresses_of=lambda host, port: [addresses.get(host, PUBLIC_ADDRESS)],
+        through_proxy=lambda url: False,
+    )
+
+
+def fetch_map(url, allowed=None):
+    """``fetch_map`` from any host, as most of these tests are about what
+    is fetched, not where from."""
+    return project_service.fetch_map(url, allowed or sources())
 
 
 @pytest.fixture
@@ -482,3 +505,239 @@ def test_a_records_file_link_is_read_as_it_is(web):
 
     assert fetch_map(f"{ZENODO_FILE}?download=1") == (MAP, "map.jsonld")
     assert len(web.calls) == 1
+
+
+# --- where a map may be read from ---------------------------------------------
+
+
+def redirect(to, status=302):
+    return {"status": status, "headers": {"Location": to}}
+
+
+def test_without_a_say_only_the_common_sites_are_read(web):
+    with pytest.raises(MapFetchError) as raised:
+        project_service.fetch_map(URL)
+
+    assert raised.value.reason == "refused"
+    assert raised.value.upstream is False
+    assert "example.org is not one of them" in raised.value.message
+    assert "FLYOVER_ALLOWED_MAP_HOSTS" in raised.value.message
+    assert not web.calls
+
+
+def test_a_host_that_is_not_allowed_is_never_asked(web):
+    with pytest.raises(MapFetchError) as raised:
+        fetch_map(URL, sources(hosts=COMMON_MAP_HOSTS))
+
+    assert raised.value.reason == "refused"
+    assert not web.calls
+
+
+@pytest.mark.parametrize(
+    "address, allow_private, why",
+    [
+        ("10.0.0.5", False, "is on a private network"),
+        ("127.0.0.1", True, "is this machine or a special-purpose address"),
+        ("169.254.169.254", True, "is this machine or a special-purpose address"),
+    ],
+)
+def test_an_allowed_host_on_this_machine_or_network_is_never_asked(
+    web, address, allow_private, why
+):
+    allowed = sources(addresses={"example.org": address}, allow_private=allow_private)
+
+    with pytest.raises(MapFetchError) as raised:
+        fetch_map(URL, allowed)
+
+    assert f"example.org {why}" in raised.value.message
+    assert raised.value.upstream is False
+    assert not web.calls
+
+
+def test_an_allowed_host_on_a_private_network_is_read_where_that_is_allowed(web):
+    web.get(URL, json=MAP)
+    allowed = sources(addresses={"example.org": "10.0.0.5"}, allow_private=True)
+
+    assert fetch_map(URL, allowed)[0] == MAP
+
+
+def test_an_address_that_sends_flyover_on_is_followed(web):
+    web.get(URL, **redirect("https://files.example.org/aya.jsonld"))
+    web.get("https://files.example.org/aya.jsonld", json=MAP)
+
+    assert fetch_map(URL) == (MAP, "aya.jsonld")
+    assert [call.request.url for call in web.calls] == [
+        URL,
+        "https://files.example.org/aya.jsonld",
+    ]
+
+
+@pytest.mark.parametrize("status", [301, 302, 303, 307, 308])
+def test_whichever_way_it_sends_flyover_on(web, status):
+    web.get(URL, **redirect("https://example.org/moved/aya.jsonld", status))
+    web.get("https://example.org/moved/aya.jsonld", json=MAP)
+
+    assert fetch_map(URL)[0] == MAP
+
+
+@pytest.mark.parametrize(
+    "location, followed",
+    [
+        ("/moved/aya.jsonld", "https://example.org/moved/aya.jsonld"),
+        ("v2/aya.jsonld", "https://example.org/projects/v2/aya.jsonld"),
+        ("//files.example.org/aya.jsonld", "https://files.example.org/aya.jsonld"),
+    ],
+)
+def test_a_new_address_is_read_against_the_one_that_named_it(web, location, followed):
+    web.get(URL, **redirect(location))
+    web.get(followed, json=MAP)
+
+    assert fetch_map(URL)[0] == MAP
+
+
+def test_being_sent_on_to_a_host_that_is_not_allowed_stops_there(web):
+    web.get(
+        "https://zenodo.org/records/1/files/map.jsonld",
+        **redirect("https://user:secret@evil.test/steal?token=abc"),
+    )
+
+    with pytest.raises(MapFetchError) as raised:
+        fetch_map(
+            "https://zenodo.org/records/1/files/map.jsonld",
+            sources(hosts=COMMON_MAP_HOSTS),
+        )
+
+    assert raised.value.reason == "refused"
+    assert raised.value.upstream is False
+    assert raised.value.message.startswith(
+        "That address sends Flyover on to https://evil.test/steal. Flyover reads "
+        "maps from web addresses only on the sites this installation allows ("
+    )
+    assert "evil.test is not one of them" in raised.value.message
+    assert "secret" not in raised.value.message
+    assert "token" not in raised.value.message
+    # The address it was sent on to was never asked.
+    assert [call.request.url for call in web.calls] == [
+        "https://zenodo.org/records/1/files/map.jsonld"
+    ]
+
+
+@pytest.mark.parametrize(
+    "location, why",
+    [
+        ("http://127.0.0.1:5000/api/v1/project", "this machine"),
+        ("http://[::1]:5000/api/v1/project", "this machine"),
+        ("http://169.254.169.254/latest/meta-data/", "this machine"),
+        ("http://10.0.0.5:7200/rest/repositories", "a private network"),
+        ("http://rdf-store:7200/rest/repositories", "a private network"),
+        ("file:///etc/passwd", "http:// or https://"),
+        ("ftp://example.org/aya.jsonld", "http:// or https://"),
+    ],
+)
+def test_being_sent_on_to_this_machine_or_network_stops_there(web, location, why):
+    web.get(URL, **redirect(location))
+    allowed = sources(addresses={"rdf-store": "172.18.0.3"})
+
+    with pytest.raises(MapFetchError) as raised:
+        fetch_map(URL, allowed)
+
+    assert raised.value.reason == "refused"
+    assert why in raised.value.message
+    assert "That address sends Flyover on to" in raised.value.message
+    assert len(web.calls) == 1
+
+
+def test_an_address_that_keeps_sending_flyover_on_is_given_up(web):
+    # One address more than Flyover follows; the last one is never asked.
+    for step in range(MAX_REDIRECTS + 1):
+        web.get(
+            f"https://example.org/hop/{step}",
+            **redirect(f"https://example.org/hop/{step + 1}"),
+        )
+
+    with pytest.raises(MapFetchError) as raised:
+        fetch_map("https://example.org/hop/0")
+
+    assert raised.value.message == (
+        "The address sent Flyover on to another one too many times."
+    )
+    assert raised.value.reason == "redirects"
+    assert raised.value.upstream is True
+    assert len(web.calls) == MAX_REDIRECTS + 1
+
+
+def test_nor_does_an_address_that_names_itself_go_on_for_ever(web):
+    web.get(URL, **redirect(URL))
+
+    with pytest.raises(MapFetchError, match="too many times"):
+        fetch_map(URL)
+
+    assert len(web.calls) == MAX_REDIRECTS + 1
+
+
+def test_a_redirect_that_names_no_address_is_an_answer_like_any_other(web):
+    web.get(URL, status=302)
+
+    with pytest.raises(MapFetchError, match="answered with HTTP 302"):
+        fetch_map(URL)
+
+
+def test_a_raw_file_on_a_host_that_is_not_allowed_says_so_itself(web):
+    web.get(PAGE, body=HTML)
+
+    with pytest.raises(MapFetchError) as raised:
+        fetch_map(PAGE, sources(hosts=("github.com",)))
+
+    assert raised.value.reason == "refused"
+    assert raised.value.message == (
+        "Flyover reads maps from web addresses only on the sites this "
+        "installation allows (github.com), and raw.githubusercontent.com is not "
+        "one of them. Download the map and open the file instead, or ask whoever "
+        "installed Flyover to add raw.githubusercontent.com to "
+        "FLYOVER_ALLOWED_MAP_HOSTS."
+    )
+    # Only the page was asked, in case it held the map after all.
+    assert [call.request.url for call in web.calls] == [PAGE]
+
+
+def test_a_raw_file_that_keeps_sending_flyover_on_is_named(web):
+    web.get(RAW, **redirect(RAW))
+    web.get(PAGE, body=HTML)
+
+    with pytest.raises(MapFetchError) as raised:
+        fetch_map(PAGE)
+
+    assert raised.value.message == (
+        f"The raw file behind that page, {RAW}, sent Flyover on too many times."
+    )
+
+
+def test_a_doi_is_read_from_zenodo_where_only_the_common_sites_are_allowed(web):
+    # The DOI's own host is never asked: Zenodo's API knows the record.
+    web.get(ZENODO_API, json=zenodo_body(("map.jsonld", 120)))
+    web.get(ZENODO_FILE, json=MAP)
+
+    assert fetch_map(DOI, sources(hosts=COMMON_MAP_HOSTS)) == (MAP, "map.jsonld")
+
+
+def test_a_record_is_not_looked_up_where_zenodo_is_not_allowed(web):
+    with pytest.raises(MapFetchError) as raised:
+        fetch_map(DOI, sources(hosts=("codeberg.org",)))
+
+    assert raised.value.reason == "refused"
+    assert "zenodo.org is not one of them" in raised.value.message
+    assert not web.calls
+
+
+def test_a_records_file_that_sends_flyover_elsewhere_says_so_itself(web):
+    web.get(ZENODO_API, json=zenodo_body(("map.jsonld", 120)))
+    web.get(ZENODO_FILE, **redirect("https://storage.example.net/map.jsonld"))
+
+    with pytest.raises(MapFetchError) as raised:
+        fetch_map(DOI, sources(hosts=COMMON_MAP_HOSTS))
+
+    assert raised.value.reason == "refused"
+    assert raised.value.message.startswith(
+        "That address sends Flyover on to https://storage.example.net/map.jsonld."
+    )
+    assert "storage.example.net is not one of them" in raised.value.message

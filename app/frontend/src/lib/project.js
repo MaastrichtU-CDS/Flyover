@@ -67,6 +67,66 @@ export function sameStore(a, b) {
   return Boolean(a && b && a.url === b.url && a.repository === b.repository)
 }
 
+// Whether a store description is of a store on another server than
+// Flyover's configured one, as the server says (see store_selection.py).
+// Work on such a store sends the data there: Flyover asks before it opens a
+// project on one.
+export function isExternalStore(store) {
+  return store?.external === true
+}
+
+// How the place the open project's map names differs from the store the
+// installation is set up with (the one that runs beside Flyover, or the one
+// its settings name), as the server says (see store_selection.py): what the
+// status bar says beside the store, and the hover that explains it. Null
+// when the two agree, when no map named a place, or for a server that says
+// nothing of it.
+//
+// - server: the map names a store on another server, and Flyover works
+//   there; the installation's own store is not used.
+// - repository: another repository on the installation's store.
+// - address: an address on this machine that is not the installation's
+//   store, which Flyover reads as its configured store.
+const MISMATCHES = {
+  server: {
+    label: 'Not the configured store',
+    says: "The project's map names a store on another server than Flyover's configured one, and Flyover works on the map's.",
+  },
+  repository: {
+    label: 'Not the configured repository',
+    says: "The project's map names another repository than Flyover's configured one, and Flyover works on the map's.",
+  },
+  address: {
+    label: "Not the map's address",
+    says: "The project's map names an address on this machine that is not the configured store's, so Flyover works on its configured store, with the map's repository.",
+  },
+}
+
+export function storeMismatch(store, configured) {
+  const kind = text(store?.mismatch)
+  const found = Object.keys(MISMATCHES).includes(kind) ? MISMATCHES[kind] : null
+  if (!found) return null
+  const lines = [found.says]
+  if (text(store.mapEndpoint)) lines.push(`The map: ${text(store.mapEndpoint)}`)
+  if (kind === 'address') {
+    if (text(store.url)) lines.push(`Flyover works on: ${text(store.url)}`)
+  } else if (text(configured?.url)) {
+    lines.push(`Configured: ${text(configured.url)}`)
+  }
+  return { kind, label: found.label, tip: lines.join('\n') }
+}
+
+// The server a store is on, as a warning names it: its host, with the port
+// when its address names one.
+export function storeHost(store) {
+  const address = text(store?.url)
+  try {
+    return new URL(address).host || address
+  } catch {
+    return address
+  }
+}
+
 // The name the status bar shows: the map's own name, else its schema's,
 // else the file's, else `fallback`. The template's placeholder name counts
 // as no name.

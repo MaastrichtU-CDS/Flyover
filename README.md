@@ -38,24 +38,23 @@ Clone the repository and start Flyover:
 ./flyover.sh                    # or: ./flyover.sh start --pull always, for the newest images
 ```
 
-The script works on Linux and macOS, and on Windows in WSL2 or Git Bash (`sh flyover.sh`). It creates every
-container, starts Flyover, and says where to find it. `./flyover.sh stop` stops Flyover and leaves the RDF store
-running for anything else that uses it (`--all` stops the store too, which then stays off until you click **Start** in
-Flyover), and `./flyover.sh status` shows which containers run and where the store stands. By hand, the same start is `docker compose create` followed by
-`docker compose up -d flyover`.
+The script works on Linux and macOS, and on Windows in WSL2 or Git Bash (`sh flyover.sh`). It starts Flyover and its
+RDF store, and says where to find Flyover. `./flyover.sh stop` stops Flyover and leaves the RDF store running for
+anything else that uses it (`--store` stops the store instead, `--all` both), and `./flyover.sh status` shows which
+containers run and where the store stands. By hand, the same start is `docker compose up -d`.
 
 Flyover opens on its home page, which offers its workflows: RDF, and OMOP and CSV, which are still under development.
 Entering the RDF workflow asks for the project's JSON-LD map, or to continue without one (see [Projects](#projects)),
-and Flyover then starts the RDF store that choice needs: the one a project's map names, or the configured one for the
-standard RDF flow. Until then the store's container exists but does not run, so it takes no memory.
-Once started, the store comes back after a restart of the machine, until you stop it yourself; Flyover leaves a store
-someone stopped alone until you click **Start** in the strip at the top. You can also start it without Flyover, with
-`docker compose start rdf-store-graphdb` (or `docker start rdf-store`), or start everything at once with
-`docker compose up -d`, as before.
+and Flyover then works on the RDF store that choice names: the one a project's map names, or the configured one for
+the standard RDF flow, and says whether it could connect to it.
 
-To stop Flyover, use `./flyover.sh stop` (or `docker compose stop`). `docker compose down` removes the containers, the
-store's too, and Flyover can start a store but never create one: after a `down`, start Flyover with `./flyover.sh`,
-which creates them again.
+Flyover starts and stops no store itself. The store runs beside Flyover, started as above, or elsewhere
+(`FLYOVER_RDF_STORE_URL`). An installation with no use for an RDF store, or with one elsewhere, starts Flyover alone:
+`./flyover.sh start --store none` (or `docker compose up -d flyover`). A later `./flyover.sh start` adds the store
+while Flyover keeps running, and `./flyover.sh stop --store` takes it away again.
+
+To stop Flyover, use `./flyover.sh stop` (or `docker compose stop`). `docker compose down` removes the containers;
+the store's data stays under `stores/rdf/`.
 
 | Service        | URL                                            | Description                                     |
 |----------------|------------------------------------------------|-------------------------------------------------|
@@ -75,8 +74,9 @@ behaves identically with any of them. The backend is selected with a single
 COMPOSE_PROFILES=qlever   # or: graphdb | rdf4j
 ```
 
-After changing the preset, recreate the stack: `docker compose down`, then `docker compose create --build` and
-`docker compose up -d flyover`.
+After changing the preset, recreate the stack: `docker compose down`, then `./flyover.sh start --build` (or
+`docker compose up -d --build`). `./flyover.sh start --store qlever` chooses a store for one start, without
+editing `.env`.
 See [`stores/rdf/README.md`](stores/rdf/README.md) for the differences between the
 backends and details of the QLever integration.
 
@@ -97,7 +97,6 @@ flyover.sh             # starts, stops and checks Flyover (Linux, macOS, Windows
 docker-compose.yml     # orchestration: the flyover app + `include:` of every module
 app/                   # the Flyover application (Flask backend + Vue frontend, one image)
 stores/rdf/            # RDF store backends (graphdb/, rdf4j/, qlever/) + their compose.yml
-stores/launcher/       # starts a store's containers once a user chooses to work on it
 docs/                  # developer documentation
 example_data/          # synthetic datasets and JSON-LD mappings
 scripts/               # helper scripts (test stack, clearing GraphDB, ...)
@@ -138,9 +137,10 @@ link to the workflow led to, which waits for your answer:
 - **Continue with** the project this browser remembers, if there is one: it is offered first, with the describe
   answers you added to it.
 - **Open a project**: drop or browse for the project's JSON-LD map, or load it from a web address: the file's own, its
-  page on Codeberg, GitHub, GitLab or a similar site, or its Zenodo record or DOI. A Zenodo record that holds several
-  maps lists them to choose from. You may start from the project's empty template and upload your own filled-in map
-  later, in any step.
+  page on Bitbucket, Codeberg, GitHub, GitLab or SourceHut, or its Zenodo record or DOI (other sites once the
+  installation allows them, see [What a map may make Flyover reach](#what-a-map-may-make-flyover-reach)). A Zenodo
+  record that holds several maps lists them to choose from. You may start from the project's empty template and upload
+  your own filled-in map later, in any step.
 - **Create a JSON-LD** to share with your partners: describe your data model once, for the sites you work with. This
   choice is under development.
 - **Continue without a project**: the standard RDF flow, on Flyover's configured RDF store, as Flyover always worked.
@@ -151,24 +151,29 @@ A project's JSON-LD names the standard its data is transformed to, in a top-leve
 `csv`. That decides which workflow uses it. A map for another workflow than the one you are in opens nothing: Flyover
 says which workflow it is for, and offers to switch there or to choose a different JSON-LD (OMOP and CSV are under
 development). The same holds for a map uploaded in a step. A map without `targetStandard` is taken as RDF, as every map
-was before, and Flyover says so when it opens it.
+was before, and Flyover says so when it opens it. The example maps in `example_data/`, the template among them, say
+`"targetStandard": "rdf"`.
 
 Cancelling leaves you on the home page, or takes you back to it.
 
 A strip above the steps shows the RDF store Flyover works on, marked **Connected** (green dot) or **Not connected**
 (red dot, with the reason on hover), and the open project, with **Switch project** to open another one or to leave it,
-and **Exit RDF**, which goes back to the home page. Leaving the workflow, by **Exit RDF** or the browser's Back button,
-asks whether to keep the RDF store running or stop it, when the store is Flyover's own and runs: **Keep it running**,
-**Stop the RDF store** (its data stays, but nothing can query it until it starts again), or **Stay**. The project stays remembered, to be offered first when you
-enter again. **Home** in the workflow's navigation bar stays inside the workflow, so clicking it
-shows a small notice beside **Exit RDF** on how to leave, each time until you click **Got it**. On the home page the
-strip names neither store nor project. Until you choose, it says **Waiting for a project choice**. While the store starts it says **Starting** (amber dot),
-and the step pages that use the store wait in their place, opening once it answers; a page already open stays as it
-is. A store someone stopped reads **Stopped**, with a **Start** button there and on the pages that need it. Flyover checks the connection every minute while its tab is visible (every two seconds while the store starts), on
-every step, and when you click the status.
+and **Exit RDF**, which goes back to the home page. Leaving the workflow leaves the store as it is, and the project
+stays remembered, to be offered first when you enter again. **Home** in the workflow's navigation bar stays inside the
+workflow, so clicking it shows a small notice beside **Exit RDF** on how to leave, each time until you click **Got it**.
+Until you choose, the strip says **Waiting for a project choice**. The step pages that use the store wait in their
+place until Flyover has heard from it (**Connecting**); when the store does not answer, they open with the reason above
+them. Flyover checks the connection every minute while its tab is visible, on every step, and when you click the
+status.
 Switching and leaving ask first and offer to download the current map, describe answers included. A choice lasts for
 the browser tab while it stays in the workflow, so a reload does not ask again; a new tab, or entering again from the
 home page, asks again. An open project stays remembered in the browser until you switch or leave it.
+
+Back on the home page, what you left is still loaded, and the page says so. The strip names the store Flyover still
+works on and where it stands, and the project this browser remembers, with **Continue in RDF** to go back in (the
+pop-up then offers that project first). The tile of the workflow you last used has a **Last used** mark showing above
+it, as a card behind the tile in a dotted line, with the project's name. The store's datasets and **Switch project**
+stay inside the workflow. Only when there is nothing to go on with does the strip say **Choose a workflow to begin**.
 
 Clicking the store opens a small panel with the datasets in it (one per ingested table), their rows and whether they
 have been described and annotated. From there you can delete one dataset, every dataset (only Flyover's own graphs; the
@@ -181,11 +186,45 @@ An endpoint on `localhost` or `127.0.0.1` means the configured store with the re
 Flyover's container `localhost` is the container itself. Flyover never creates repositories: one the store lacks shows
 as unreachable in the strip.
 
-Flyover starts its own store only when you choose to work on it: by opening a project on it, or by continuing without
-a project. A store on another server is not Flyover's to start. Flyover stops its store only when you ask it to, as
-you leave the workflow, since other tools may use the store too. Flyover has no access to Docker itself: a small
-launcher service (`stores/launcher/`) starts and stops only the containers the stack labels as a store. If the store runs elsewhere, set `FLYOVER_STORE_LAUNCHER_URL` empty and Flyover takes the
-store as running.
+When the place a map names is not the store this installation is set up with, a small notice beside the store in the
+strip says so, with both addresses on hover:
+
+- **Not the configured store**: the map names a store on another server, and Flyover works there, so the store that
+  runs beside Flyover is not used.
+- **Not the configured repository**: the map names another repository on the configured store.
+- **Not the map's address**: the map names an address on this machine that is not the configured store's (another
+  port, say), and Flyover works on its configured store, with the map's repository. Flyover can tell only when it
+  knows where its users reach the store (`FLYOVER_RDF_STORE_PUBLIC_URL`, which `docker-compose.yml` sets).
+
+#### What a map may make Flyover reach
+
+A map decides where Flyover sends the data, and a map can come from anyone. Two lists, set by whoever installs Flyover,
+limit what a map may make Flyover reach. Each names hosts, separated by commas: `example.org` (and `www.example.org`
+with it), `*.example.org` (every host under `example.org`) or `*` (any host).
+
+| Setting | What it allows | When not set |
+|---------|----------------|--------------|
+| `FLYOVER_ALLOWED_STORE_HOSTS` | The servers, besides the configured store's own, that a map's `endpoint` may move the work to | None: a map that names a store on another server is refused |
+| `FLYOVER_ALLOWED_MAP_HOSTS` | The sites a map is read from by its web address | `bitbucket.org`, `codeberg.org`, `git.sr.ht`, `github.com`, `gitlab.com`, `raw.githubusercontent.com` and `zenodo.org`; set it empty and maps are opened from files only |
+| `FLYOVER_ALLOW_PRIVATE_MAP_HOSTS` | `true` lets a listed site be on a private network (a hospital's own GitLab) | `false` |
+
+- **The store.** A repository on the configured store's own server needs no leave, by its address, by the address
+  users reach it at, or as `localhost`. A map that names a store on any other server is refused, with the host to add
+  to `FLYOVER_ALLOWED_STORE_HOSTS`, and nothing is opened. Even for a server on the list, Flyover asks before it opens
+  the project: the question names the server the data you ingest, describe and annotate would be sent to, and it is
+  asked whether or not a project is open. Open such a project only if you trust that server and where the map came
+  from.
+- **The map's address.** Flyover's server fetches the address, so it reads only the listed sites, and never one on
+  this machine, on a link-local address (where cloud providers serve a machine's credentials) or, unless
+  `FLYOVER_ALLOW_PRIVATE_MAP_HOSTS` is `true`, on a private network. An address that sends Flyover on to another one
+  is followed at most five times, and each address is checked like the first. A map from anywhere else can still be
+  downloaded and opened as a file.
+
+Set them in `.env` or in your shell; `docker-compose.yml` passes them to the app.
+
+Flyover starts and stops no store, and has no access to Docker: the store a project works on has to run already,
+beside Flyover (see [Quick Start](#quick-start)) or elsewhere. The strip at the top says whether Flyover could
+connect to it.
 
 A map uploaded in a step is checked against the open project. The project's own map (the same schema) replaces the
 working copy, after asking if you added describe answers since it was loaded; another project's map asks whether to
@@ -333,12 +372,10 @@ window.MyFeatureApp = MyFeatureApp;
 
 ## Third-party logos
 
-The home page shows W3C's [Semantic Web logo](http://www.w3.org/2001/sw/) (the cube) for RDF and the logo of
-[OHDSI](https://www.ohdsi.org/), which maintains the OMOP Common Data Model, in white and under their owners' terms:
-OHDSI's own white version, and the cube turned white, which W3C allows. Neither W3C nor OHDSI endorses Flyover or is
-affiliated with it. See
-[`app/backend/data_descriptor/static/logos/README.md`](app/backend/data_descriptor/static/logos/README.md) for where
-they come from and the terms they are used under.
+The home page shows the logo of [OHDSI](https://www.ohdsi.org/), which maintains the OMOP Common Data Model, in
+OHDSI's own white version and under its terms. OHDSI does not endorse Flyover and is not affiliated with it. See
+[`app/backend/data_descriptor/static/logos/README.md`](app/backend/data_descriptor/static/logos/README.md) for where it
+comes from and the terms it is used under. The RDF workflow's knowledge graph is Flyover's own drawing.
 
 ## References
 

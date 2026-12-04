@@ -32,6 +32,7 @@ describe('HomeView', () => {
   beforeEach(() => {
     setActivePinia(createPinia())
     sessionStorage.clear()
+    localStorage.clear()
     router.push.mockClear()
   })
 
@@ -64,7 +65,7 @@ describe('HomeView', () => {
     const features = (id) => tile(id).findAll('.step-features li').map((item) => item.text())
 
     expect(tile('rdf').find('.step-description').text()).toBe(
-      'Transform your data to F.A.I.R. resources using the flexibility of RDF, coupled with an RDF store.'
+      'Transform your data into knowledge graphs using the flexibility of RDF, coupled with an RDF store.'
     )
     // RDF's flexibility against OMOP's standards, point for point.
     expect(features('rdf')).toEqual([
@@ -90,15 +91,15 @@ describe('HomeView', () => {
     ])
   })
 
-  it("shows W3C's and OHDSI's logos in white in the circles, and says Flyover is not OHDSI's", () => {
+  it("shows a knowledge graph and OHDSI's logo in white in the circles, and says Flyover is not OHDSI's", () => {
     const wrapper = mountHome()
 
-    // W3C asks for this alt text on its Semantic Web cube.
+    // Flyover's own drawing, in black, turned white; the title names it.
     const rdf = wrapper.find('#rdf-card .step-icon img')
-    expect(rdf.attributes('src')).toBe('/static/logos/w3c-semantic-web-cube.svg')
-    expect(rdf.attributes('alt')).toBe('W3C Semantic Web Logo')
-    // W3C lets the cube take other colours; OHDSI publishes its own white logo.
+    expect(rdf.attributes('src')).toBe('/static/icons/knowledge-graph.svg')
+    expect(rdf.attributes('alt')).toBe('')
     expect(rdf.classes()).toContain('is-whitened')
+    // OHDSI publishes its own white logo, shown as it is.
     const ohdsi = wrapper.find('#omop-card .step-icon img')
     expect(ohdsi.attributes('src')).toBe('/static/logos/ohdsi-logo-only-white.png')
     expect(ohdsi.classes()).not.toContain('is-whitened')
@@ -157,6 +158,88 @@ describe('HomeView', () => {
     expect(wrapper.find('#csv-card .workflow-badge').text()).toBe('Under development')
   })
 
+  describe('the workflow last used', () => {
+    const AYA = { name: 'AYA mapping', version: '1.0.0', targetStandard: 'rdf' }
+
+    it('is not marked on a first visit', () => {
+      const wrapper = mountHome()
+
+      expect(wrapper.find('.workflow-last-used').exists()).toBe(false)
+      expect(wrapper.find('.workflow-card.is-last-used').exists()).toBe(false)
+    })
+
+    it('gets a mark behind its tile, with the project this browser remembers', async () => {
+      const project = useProjectStore()
+      project.enterWorkflow('rdf')
+      project.exitWorkflow()
+      project.project = AYA
+      const wrapper = mountHome()
+
+      const mark = wrapper.find('#rdf-last-used')
+      expect(mark.text().replace(/\s+/g, ' ')).toBe('Last used · AYA mapping · v1.0.0')
+      // Part of the tile, before the rest of it: it moves with the tile, and
+      // is read out with it.
+      expect(wrapper.find('#rdf-card').element.firstElementChild).toBe(mark.element)
+      expect(wrapper.findAll('.workflow-last-used')).toHaveLength(1)
+      // Only that tile is drawn over a mark.
+      expect(wrapper.findAll('.workflow-card.is-last-used').map((tile) => tile.element.id)).toEqual([
+        'rdf-card',
+      ])
+    })
+
+    it('says only that it was used when the browser remembers no project', () => {
+      const project = useProjectStore()
+      project.enterWorkflow('rdf')
+      project.exitWorkflow()
+      const wrapper = mountHome()
+
+      expect(wrapper.find('#rdf-last-used').text()).toBe('Last used')
+    })
+
+    it('is kept by the browser, for the next visit', () => {
+      useProjectStore().enterWorkflow('rdf')
+      // Another tab, another day: a new store, the same browser.
+      setActivePinia(createPinia())
+      sessionStorage.clear()
+      const wrapper = mountHome()
+
+      expect(wrapper.find('#rdf-last-used').exists()).toBe(true)
+      expect(useProjectStore().workflow).toBe(null)
+    })
+
+    it('is the one a remembered project is for, in a browser that kept no last one', () => {
+      useProjectStore().project = AYA
+      const wrapper = mountHome()
+
+      expect(wrapper.find('#rdf-last-used').text().replace(/\s+/g, ' ')).toBe(
+        'Last used · AYA mapping · v1.0.0'
+      )
+    })
+
+    it('still asks for the project when its tile is chosen', async () => {
+      const project = useProjectStore()
+      project.enterWorkflow('rdf')
+      project.exitWorkflow()
+      project.project = AYA
+      const wrapper = mountHome()
+
+      await wrapper.find('#rdf-card').trigger('click')
+
+      expect(project.picker).toEqual({ open: true, mode: 'enter', workflow: 'rdf', target: '/rdf' })
+    })
+
+    it('opens the workflow from its mark as from the rest of its tile', async () => {
+      const project = useProjectStore()
+      project.enterWorkflow('rdf')
+      project.exitWorkflow()
+      const wrapper = mountHome()
+
+      await wrapper.find('#rdf-last-used').trigger('click')
+
+      expect(project.picker).toEqual({ open: true, mode: 'enter', workflow: 'rdf', target: '/rdf' })
+    })
+  })
+
   it('asks for the project here first, from the RDF tile and the start button', async () => {
     const wrapper = mountHome()
     const project = useProjectStore()
@@ -164,12 +247,12 @@ describe('HomeView', () => {
     await wrapper.find('#rdf-card').trigger('click')
 
     // The pop-up goes on to the RDF landing once the tab has chosen.
-    expect(project.picker).toEqual({ open: true, mode: 'enter', target: '/rdf' })
+    expect(project.picker).toEqual({ open: true, mode: 'enter', workflow: 'rdf', target: '/rdf' })
     expect(router.push).not.toHaveBeenCalled()
 
     project.closePicker()
     await wrapper.find('#home-start').trigger('click')
-    expect(project.picker).toEqual({ open: true, mode: 'enter', target: '/rdf' })
+    expect(project.picker).toEqual({ open: true, mode: 'enter', workflow: 'rdf', target: '/rdf' })
     expect(router.push).not.toHaveBeenCalled()
   })
 

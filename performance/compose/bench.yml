@@ -23,9 +23,6 @@ services:
       FLYOVER_RDF_STORE_URL: http://rdf-store:7200
       FLYOVER_RDF_STORE_PUBLIC_URL: http://localhost:${BENCH_STORE_PORT:?the side's store port}
       FLYOVER_REPOSITORY_NAME: ${BENCH_REPOSITORY:-userRepo}
-      # The store below is already running: no launcher starts it. Versions
-      # from before stores started on demand ignore the setting.
-      FLYOVER_STORE_LAUNCHER_URL: ""
       FLASK_ENV: production
     depends_on:
       - rdf-store

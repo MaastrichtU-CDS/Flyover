@@ -8,22 +8,28 @@ which is imported in a fresh process because it monkey-patches gevent.
 
 import json
 import os
+import re
 import subprocess
 import sys
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import create_autospec
 
 import pytest
+import responses
 
 import app_factory
 from app_factory import AppSettings, SessionCache, build_app_context, create_app
 from services.ingest_service import IngestService
+from services.map_sources import COMMON_MAP_HOSTS, MapSources
+from services.project_service import MapFetchError, fetch_map
 from services.rdf_store_service import RDFStoreService
 from services.store_selection import SelectedStoreService, StoreAddress, StoreSelection
 from services.suggestions import SuggestionService
 from tests.api.support import REPO, STORE_URL, api_settings
 
 PACKAGE_DIR = Path(app_factory.__file__).parent
+COMPOSE_FILE = PACKAGE_DIR.parents[2] / "docker-compose.yml"
 
 
 class TestSettingsFromTheEnvironment:
@@ -64,33 +70,17 @@ class TestSettingsFromTheEnvironment:
         assert settings.rdf_store_url == "http://rdf-store:7200"
         assert settings.rdf_store_public_url == shown
 
-    @pytest.mark.parametrize(
-        "environ, launcher_url, module",
-        [
-            ({}, "", "rdf-store"),
-            (
-                {"FLYOVER_STORE_LAUNCHER_URL": " http://store-launcher:7290 "},
-                "http://store-launcher:7290",
-                "rdf-store",
-            ),
-            ({"FLYOVER_RDF_STORE_MODULE": "rdf-store-2"}, "", "rdf-store-2"),
-            ({"FLYOVER_RDF_STORE_MODULE": " "}, "", "rdf-store"),
-        ],
-    )
-    def test_the_store_launcher_is_read_and_absent_without_its_address(
-        self, environ, launcher_url, module
-    ):
-        for base in (
-            {},
-            {
-                "FLYOVER_RDF_STORE_URL": "http://rdf-store:7200",
-                "FLYOVER_REPOSITORY_NAME": "r",
-            },
-        ):
-            settings = AppSettings.from_env({**base, **environ})
+    def test_a_setting_left_from_when_flyover_started_stores_changes_nothing(self):
+        # Flyover starts and stops no store: an installation that still sets
+        # the launcher's address gets the same settings as one that does not.
+        base = {
+            "FLYOVER_RDF_STORE_URL": "http://rdf-store:7200",
+            "FLYOVER_REPOSITORY_NAME": "r",
+        }
 
-            assert settings.store_launcher_url == launcher_url
-            assert settings.rdf_store_module == module
+        assert AppSettings.from_env(
+            {**base, "FLYOVER_STORE_LAUNCHER_URL": "http://store-launcher:7290"}
+        ) == AppSettings.from_env(base)
 
     def test_outside_docker_the_public_address_is_read_too(self):
         settings = AppSettings.from_env(
@@ -145,6 +135,143 @@ class TestSettingsFromTheEnvironment:
         monkeypatch.setenv("FLYOVER_REPOSITORY_NAME", "envRepo")
 
         assert AppSettings.from_env().repo == "envRepo"
+
+
+IN_DOCKER = {
+    "FLYOVER_RDF_STORE_URL": "http://rdf-store:7200",
+    "FLYOVER_REPOSITORY_NAME": "userRepo",
+}
+IN_DOCKER_OR_NOT = pytest.mark.parametrize(
+    "base", [IN_DOCKER, {}], ids=["docker", "local"]
+)
+
+
+class TestTheStoreServersAMapMayName:
+    """``FLYOVER_ALLOWED_STORE_HOSTS``, in and outside Docker."""
+
+    @IN_DOCKER_OR_NOT
+    def test_an_installation_that_says_nothing_allows_no_other_server(self, base):
+        assert AppSettings.from_env(dict(base)).allowed_store_hosts == ()
+
+    @IN_DOCKER_OR_NOT
+    def test_the_servers_it_lists_are_read(self, base):
+        settings = AppSettings.from_env(
+            {
+                **base,
+                "FLYOVER_ALLOWED_STORE_HOSTS": "store.hospital.example, *.aya.example",
+            }
+        )
+
+        assert settings.allowed_store_hosts == (
+            "store.hospital.example",
+            "*.aya.example",
+        )
+
+    def test_an_entry_that_is_no_host_is_left_out(self):
+        settings = AppSettings.from_env(
+            {
+                **IN_DOCKER,
+                "FLYOVER_ALLOWED_STORE_HOSTS": "store.example.org, store_two!",
+            }
+        )
+
+        # A typing error allows less, never more.
+        assert settings.allowed_store_hosts == ("store.example.org",)
+
+
+class TestTheSitesAMapIsReadFrom:
+    """``FLYOVER_ALLOWED_MAP_HOSTS`` and ``FLYOVER_ALLOW_PRIVATE_MAP_HOSTS``,
+    in and outside Docker."""
+
+    @IN_DOCKER_OR_NOT
+    def test_an_installation_that_says_nothing_reads_the_common_sites(self, base):
+        settings = AppSettings.from_env(dict(base))
+
+        assert settings.allowed_map_hosts == COMMON_MAP_HOSTS
+        assert settings.allow_private_map_hosts is False
+
+    @IN_DOCKER_OR_NOT
+    def test_the_sites_it_lists_and_the_switch_are_read(self, base):
+        settings = AppSettings.from_env(
+            {
+                **base,
+                "FLYOVER_ALLOWED_MAP_HOSTS": "git.hospital.example zenodo.org",
+                "FLYOVER_ALLOW_PRIVATE_MAP_HOSTS": " True ",
+            }
+        )
+
+        assert settings.allowed_map_hosts == ("git.hospital.example", "zenodo.org")
+        assert settings.allow_private_map_hosts is True
+
+    @pytest.mark.parametrize("value", ["", "  ", ","])
+    def test_a_list_set_to_nothing_allows_no_site(self, value):
+        settings = AppSettings.from_env(
+            {**IN_DOCKER, "FLYOVER_ALLOWED_MAP_HOSTS": value}
+        )
+
+        assert settings.allowed_map_hosts == ()
+
+    @pytest.mark.parametrize("value", ["", "false", "0", "no", "yes", "1", "on"])
+    def test_only_the_word_true_allows_private_networks(self, value):
+        settings = AppSettings.from_env(
+            {**IN_DOCKER, "FLYOVER_ALLOW_PRIVATE_MAP_HOSTS": value}
+        )
+
+        assert settings.allow_private_map_hosts is False
+
+    def test_an_entry_that_is_no_host_is_left_out(self):
+        settings = AppSettings.from_env(
+            {**IN_DOCKER, "FLYOVER_ALLOWED_MAP_HOSTS": "git.example.org, -oops-"}
+        )
+
+        assert settings.allowed_map_hosts == ("git.example.org",)
+
+
+class TestTheComposeFile:
+    """What ``docker-compose.yml`` hands the app when the installer set
+    nothing: the same as the app's own defaults."""
+
+    @staticmethod
+    def _default(setting: str) -> str:
+        line = re.search(
+            rf"^\s*- {setting}=\$\{{{setting}:?-([^}}]*)\}}\s*$",
+            COMPOSE_FILE.read_text(encoding="utf-8"),
+            re.MULTILINE,
+        )
+        assert line, f"docker-compose.yml does not set {setting}"
+        return line.group(1)
+
+    def _settings(self) -> AppSettings:
+        return AppSettings.from_env(
+            {
+                **IN_DOCKER,
+                **{
+                    setting: self._default(setting)
+                    for setting in (
+                        "FLYOVER_ALLOWED_MAP_HOSTS",
+                        "FLYOVER_ALLOW_PRIVATE_MAP_HOSTS",
+                        "FLYOVER_ALLOWED_STORE_HOSTS",
+                    )
+                },
+            }
+        )
+
+    def test_it_lists_the_common_map_sites(self):
+        assert self._settings().allowed_map_hosts == COMMON_MAP_HOSTS
+
+    def test_it_allows_no_private_network_and_no_other_store_server(self):
+        settings = self._settings()
+
+        assert settings.allow_private_map_hosts is False
+        assert settings.allowed_store_hosts == ()
+
+    def test_a_list_set_empty_stays_empty(self):
+        # ${NAME-default}, not ${NAME:-default}: an installer who sets a
+        # list to nothing means nothing, not the default.
+        text = COMPOSE_FILE.read_text(encoding="utf-8")
+
+        assert "${FLYOVER_ALLOWED_MAP_HOSTS-" in text
+        assert "${FLYOVER_ALLOWED_STORE_HOSTS-" in text
 
 
 class TestTheDefaultWiring:
@@ -283,6 +410,45 @@ class TestTheSelectedStore:
 
         assert context["store_selection"] is selection
         assert context["rdf_store_service"].rdf_store_url == "http://elsewhere:7200"
+
+
+class TestTheAllowedStoreServers:
+    def test_the_store_selection_gets_the_installations_list(self, tmp_path):
+        settings = replace(
+            api_settings(tmp_path), allowed_store_hosts=("store.hospital.example",)
+        )
+
+        selection = build_app_context(settings)["store_selection"]
+
+        assert selection.allowed_hosts == ("store.hospital.example",)
+
+
+class TestTheAllowedMapSites:
+    def test_a_map_is_fetched_from_the_installations_sites_only(self, tmp_path):
+        settings = replace(
+            api_settings(tmp_path),
+            allowed_map_hosts=("git.hospital.example",),
+            allow_private_map_hosts=True,
+        )
+
+        fetch = build_app_context(settings)["fetch_map"]
+
+        assert fetch.func is fetch_map
+        assert fetch.keywords == {
+            "sources": MapSources(hosts=("git.hospital.example",), allow_private=True)
+        }
+
+    def test_the_default_wiring_refuses_a_site_that_is_not_listed(self, tmp_path):
+        fetch = build_app_context(api_settings(tmp_path))["fetch_map"]
+
+        with responses.RequestsMock() as web:
+            with pytest.raises(MapFetchError) as refused:
+                fetch("https://maps.example.net/aya.jsonld")
+            requested = len(web.calls)
+
+        assert refused.value.reason == "refused"
+        assert refused.value.upstream is False
+        assert requested == 0
 
 
 class TestTheDefaultHelpers:
@@ -462,4 +628,4 @@ class TestTheGunicornEntryPoint:
         assert built["compress"] is True
         assert "/api/v1/suggestions/status" in built["routes"]
         assert "/<path:subpath>" in built["routes"]
-        assert len(built["routes"]) == 54
+        assert len(built["routes"]) == 52

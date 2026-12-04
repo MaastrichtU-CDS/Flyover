@@ -12,16 +12,15 @@ import json
 import os
 import stat
 from dataclasses import replace
-from unittest.mock import ANY, create_autospec
 
 import pytest
 
 from app_factory import create_app
 from services import project_service
 from services.project_service import MapFetchError, MapFileChoice
-from services.store_launcher import LauncherError
-from services.store_lifecycle import StoreLifecycle
-from services.store_selection import LOCALHOST_NOTE
+from services.rdf_store_service import STORE_NOT_REACHED
+from services.store_selection import LOCALHOST_NOTE, PUBLIC_ADDRESS_NOTE
+from services.store_status import START_THE_STORE
 from tests.api.support import REPO, STORE_URL, build_api_app, valid_mapping
 
 PROJECT_STORE = "http://rdf-store.test:7200"  # what valid_mapping()'s endpoint names
@@ -31,6 +30,10 @@ CONFIGURED_STORE = {
     "url": f"{STORE_URL}/repositories/{REPO}",
     "source": "configured",
     "note": "",
+    "external": False,
+    # No map named it.
+    "mapEndpoint": "",
+    "mismatch": "",
 }
 
 
@@ -38,11 +41,12 @@ CONFIGURED_STORE = {
 NO_PROJECT = {
     "project": None,
     "route": None,
+    "workflow": None,
     "store": CONFIGURED_STORE,
     "configuredStore": CONFIGURED_STORE,
 }
 # The standard RDF flow, chosen without a project.
-STANDARD_FLOW = {**NO_PROJECT, "route": "standard"}
+STANDARD_FLOW = {**NO_PROJECT, "route": "standard", "workflow": "rdf"}
 
 
 def _put(client, mapping=None, **fields):
@@ -67,16 +71,6 @@ def selection(app):
 @pytest.fixture
 def state_file(doubles):
     return doubles.settings.state_file
-
-
-@pytest.fixture
-def lifecycle():
-    """A store lifecycle that starts and stops nothing, for the routes to
-    call; it says the store is Flyover's to start and stop."""
-    double = create_autospec(StoreLifecycle, instance=True)
-    double.status.return_value = ("reachable", "")
-    double.manages.return_value = True
-    return double
 
 
 # ---------------------------------------------------------------------------
@@ -117,6 +111,10 @@ class TestTheOpenProject:
             "url": f"{PROJECT_STORE}/repositories/userRepo",
             "source": "project",
             "note": "",
+            # Another server than the configured store's: the data goes there.
+            "external": True,
+            "mapEndpoint": f"{PROJECT_STORE}/repositories/userRepo",
+            "mismatch": "server",
         }
         # Working without a project would mean the configured store.
         assert described["configuredStore"] == CONFIGURED_STORE
@@ -208,6 +206,10 @@ class TestOpeningAProject:
             "url": "http://localhost:7200/repositories/aya",
             "source": "project",
             "note": LOCALHOST_NOTE,
+            # Another repository, on the configured store's own server.
+            "external": False,
+            "mapEndpoint": "http://localhost:7200/repositories/aya",
+            "mismatch": "repository",
         }
         # ...and reached at the configured store's address.
         assert selection.current.base_url == STORE_URL
@@ -270,6 +272,7 @@ class TestOpeningAProject:
 
         saved = json.loads(open(state_file, encoding="utf-8").read())
         assert saved["version"] == 1
+        assert saved["workflow"] == "rdf"
         assert saved["token"] == "t1"
         assert saved["fileName"] == "aya.jsonld"
         assert saved["mapping"] == valid_mapping()
@@ -315,6 +318,193 @@ class TestOpeningAProject:
         assert error["path"] == "endpoint"
         assert reason in error["message"]
         assert selection.current == selection.configured
+
+    def test_a_store_on_a_server_the_installation_does_not_allow_is_refused(
+        self, client, selection, session_cache, state_file
+    ):
+        endpoint = (
+            "https://flyover:s3cret@elsewhere.example.net:7200/repositories/aya"
+            "/statements"
+        )
+
+        response = _put(client, _with_endpoint(endpoint))
+
+        assert response.status_code == 400
+        body = response.get_json()
+        assert body == {
+            "error": (
+                "This installation does not allow the store the map's endpoint "
+                "names."
+            ),
+            "validation_errors": [
+                {
+                    "path": "endpoint",
+                    "severity": "error",
+                    "message": (
+                        "The endpoint https://elsewhere.example.net:7200/"
+                        "repositories/aya/statements is on elsewhere.example.net, "
+                        "which is neither Flyover's configured store nor a server "
+                        "this installation lets a map send data to."
+                    ),
+                    "suggestion": (
+                        "Leave the endpoint empty to use Flyover's configured "
+                        "store, or ask whoever installed Flyover to add "
+                        "elsewhere.example.net to FLYOVER_ALLOWED_STORE_HOSTS."
+                    ),
+                    "value": (
+                        "https://elsewhere.example.net:7200/repositories/aya"
+                        "/statements"
+                    ),
+                }
+            ],
+        }
+        # Nothing changed: no project, no other store, nothing written.
+        assert session_cache.jsonld_mapping is None
+        assert selection.current == selection.configured
+        assert not os.path.exists(state_file)
+
+    @pytest.mark.parametrize(
+        "endpoint",
+        [
+            "http://rdf-store.test.evil.example/repositories/aya",
+            "http://evil-rdf-store.test/repositories/aya",
+            "http://sub.rdf-store.test/repositories/aya",
+            "http://10.0.0.5:7200/repositories/aya",
+            "http://[2001:db8::7]:7200/repositories/aya",
+        ],
+    )
+    def test_a_server_that_only_looks_like_an_allowed_one_is_refused(
+        self, client, selection, endpoint
+    ):
+        response = _put(client, _with_endpoint(endpoint))
+
+        assert response.status_code == 400
+        assert "does not allow the store" in response.get_json()["error"]
+        assert selection.current == selection.configured
+
+    def test_an_installation_allows_no_other_server_until_it_names_one(
+        self, doubles, spa_dir
+    ):
+        # The settings Flyover starts with: no allowed store hosts.
+        settings = replace(doubles.settings, allowed_store_hosts=())
+        app = create_app(settings, context=doubles.context(), spa_dir=str(spa_dir))
+        client = app.test_client()
+        selection = app.config["APP_CONTEXT"]["store_selection"]
+
+        refused = _put(client)  # the fixture map names rdf-store.test
+
+        assert refused.status_code == 400
+        [error] = refused.get_json()["validation_errors"]
+        assert (
+            "add rdf-store.test to FLYOVER_ALLOWED_STORE_HOSTS" in error["suggestion"]
+        )
+        assert selection.current == selection.configured
+
+        # The configured store's own server needs no leave: another of its
+        # repositories, by its address or as localhost, and no endpoint at all.
+        for endpoint, repository in [
+            (f"{STORE_URL}/repositories/aya/statements", "aya"),
+            ("http://localhost:7200/repositories/local", "local"),
+            (None, REPO),
+        ]:
+            opened = _put(client, _with_endpoint(endpoint))
+
+            assert opened.status_code == 200, endpoint
+            assert opened.get_json()["store"]["repository"] == repository
+            assert opened.get_json()["store"]["external"] is False
+            assert selection.current.base_url == STORE_URL
+
+    def test_an_installation_may_allow_any_server(self, doubles, spa_dir):
+        settings = replace(doubles.settings, allowed_store_hosts=("*",))
+        app = create_app(settings, context=doubles.context(), spa_dir=str(spa_dir))
+
+        opened = _put(
+            app.test_client(),
+            _with_endpoint("https://elsewhere.example.net/repositories/aya"),
+        )
+
+        assert opened.status_code == 200
+        assert opened.get_json()["store"]["external"] is True
+
+    def test_the_configured_store_named_by_its_public_address_is_the_configured_one(
+        self, doubles, spa_dir
+    ):
+        # Its users reach the store at an address of its own, which a map
+        # written at the site may name.
+        settings = replace(
+            doubles.settings,
+            rdf_store_public_url="https://graphdb.hospital.example",
+            allowed_store_hosts=(),
+        )
+        app = create_app(settings, context=doubles.context(), spa_dir=str(spa_dir))
+        selection = app.config["APP_CONTEXT"]["store_selection"]
+
+        opened = _put(
+            app.test_client(),
+            _with_endpoint(
+                "https://GraphDB.hospital.example:443/repositories/aya/statements"
+            ),
+        )
+
+        assert opened.status_code == 200
+        assert opened.get_json()["store"] == {
+            "kind": "rdf-store",
+            "repository": "aya",
+            "url": "https://graphdb.hospital.example/repositories/aya",
+            "source": "project",
+            "note": PUBLIC_ADDRESS_NOTE,
+            "external": False,
+            # As the map wrote its server.
+            "mapEndpoint": "https://GraphDB.hospital.example:443/repositories/aya",
+            "mismatch": "repository",
+        }
+        # Reached where the app reaches the configured store.
+        assert selection.current.base_url == STORE_URL
+        assert selection.current.repository == "aya"
+
+    def test_a_map_that_names_another_address_on_this_machine_is_told_so(
+        self, doubles, spa_dir
+    ):
+        # The store runs beside Flyover, and its users reach it at
+        # localhost:7200; the map was written for one at another port.
+        settings = replace(
+            doubles.settings, rdf_store_public_url="http://localhost:7200"
+        )
+        app = create_app(settings, context=doubles.context(), spa_dir=str(spa_dir))
+        client = app.test_client()
+
+        opened = _put(
+            client, _with_endpoint("http://localhost:7201/repositories/aya/statements")
+        ).get_json()["store"]
+
+        # Flyover works on its configured store, with the map's repository...
+        assert opened["url"] == "http://localhost:7200/repositories/aya"
+        # ...and says what the map wrote, and that it is not that.
+        assert opened["mapEndpoint"] == "http://localhost:7201/repositories/aya"
+        assert opened["mismatch"] == "address"
+        # The status bar hears the same with every check of the store.
+        status = client.get("/api/v1/project/store-status").get_json()
+        assert status["store"] == opened
+        # Without the project, there is no map to differ from.
+        closed = client.delete("/api/v1/project").get_json()["store"]
+        assert (closed["mapEndpoint"], closed["mismatch"]) == ("", "")
+
+    def test_a_map_that_names_the_installations_store_differs_in_nothing(
+        self, doubles, spa_dir
+    ):
+        settings = replace(
+            doubles.settings, rdf_store_public_url="http://localhost:7200"
+        )
+        app = create_app(settings, context=doubles.context(), spa_dir=str(spa_dir))
+
+        opened = _put(
+            app.test_client(),
+            _with_endpoint(f"http://127.0.0.1:7200/repositories/{REPO}/statements"),
+        ).get_json()["store"]
+
+        assert opened["mismatch"] == ""
+        assert opened["source"] == "configured"
+        assert opened["mapEndpoint"] == f"http://127.0.0.1:7200/repositories/{REPO}"
 
     @pytest.mark.parametrize(
         "body", [{}, {"mapping": "a map"}, {"mapping": ["a", "map"]}, ["mapping"]]
@@ -362,7 +552,12 @@ class TestClosingTheProject:
         # The next worker must know the standard RDF flow was chosen.
         with open(state_file, encoding="utf-8") as handle:
             saved = json.load(handle)
-        assert saved == {"version": 1, "route": "standard", "run": saved["run"]}
+        assert saved == {
+            "version": 1,
+            "route": "standard",
+            "workflow": "rdf",
+            "run": saved["run"],
+        }
 
     def test_without_a_project_the_sessions_own_map_stays(self, client, session_cache):
         # A map an upload put in the session while no project was open is
@@ -413,11 +608,38 @@ class TestCheckingAMap:
                 "url": f"{PROJECT_STORE}/repositories/userRepo",
                 "source": "project",
                 "note": "",
+                "external": True,
+                "mapEndpoint": f"{PROJECT_STORE}/repositories/userRepo",
+                "mismatch": "server",
             },
         }
         assert session_cache.jsonld_mapping is None
         assert selection.current == selection.configured
         assert not os.path.exists(state_file)
+
+    def test_a_store_that_is_not_allowed_is_an_answer_with_what_to_do(
+        self, client, selection
+    ):
+        response = client.post(
+            "/api/v1/project/check",
+            json={
+                "mapping": _with_endpoint(
+                    "https://elsewhere.example.net/repositories/aya"
+                )
+            },
+        )
+
+        assert response.status_code == 200
+        body = response.get_json()
+        assert body["valid"] is False
+        assert body["error"] == (
+            "This installation does not allow the store the map's endpoint names."
+        )
+        [error] = body["validation_errors"]
+        assert error["path"] == "endpoint"
+        assert "elsewhere.example.net" in error["message"]
+        assert "FLYOVER_ALLOWED_STORE_HOSTS" in error["suggestion"]
+        assert selection.current == selection.configured
 
     def test_a_map_that_cannot_be_opened_is_answered_with_the_reasons(self, client):
         mapping = valid_mapping()
@@ -491,6 +713,71 @@ class TestTheStandardAMapTargets:
 
 
 # ---------------------------------------------------------------------------
+# The workflow a choice is for
+# ---------------------------------------------------------------------------
+
+UNDER_DEVELOPMENT = (
+    "The {} workflow is under development, so Flyover cannot work in it yet."
+)
+
+
+class TestTheWorkflowAChoiceIsFor:
+    @pytest.mark.parametrize("named", [{"workflow": "rdf"}, {}], ids=["rdf", "none"])
+    def test_a_project_opens_in_the_workflow_the_browser_names_rdf_by_default(
+        self, client, named
+    ):
+        response = _put(client, **named)
+
+        assert response.status_code == 200
+        assert response.get_json()["workflow"] == "rdf"
+        assert client.get("/api/v1/project").get_json()["workflow"] == "rdf"
+
+    def test_a_workflow_under_development_opens_no_project(self, client, state_file):
+        response = _put(client, mapping=_targeting("omop"), workflow="omop")
+
+        assert response.status_code == 400
+        assert response.get_json()["error"] == UNDER_DEVELOPMENT.format("OMOP")
+        assert client.get("/api/v1/project").get_json() == NO_PROJECT
+        assert not os.path.exists(state_file)
+
+    @pytest.mark.parametrize(
+        "workflow", ["sql", 7, ["rdf"]], ids=["name", "number", "list"]
+    )
+    def test_a_workflow_flyover_does_not_have_opens_no_project(self, client, workflow):
+        response = _put(client, workflow=workflow)
+
+        assert response.status_code == 400
+        assert response.get_json()["error"].startswith("Flyover has no workflow called")
+        assert client.get("/api/v1/project").get_json() == NO_PROJECT
+
+    def test_working_without_a_project_is_for_the_workflow_the_query_names(
+        self, client
+    ):
+        response = client.delete("/api/v1/project?workflow=rdf")
+
+        assert response.status_code == 200
+        assert response.get_json() == STANDARD_FLOW
+
+    @pytest.mark.route("DELETE", "/api/v1/project", "failure")
+    def test_a_workflow_under_development_cannot_be_chosen_and_nothing_changes(
+        self, client, state_file
+    ):
+        _put(client, token="t1")
+        with open(state_file, encoding="utf-8") as handle:
+            before = handle.read()
+
+        response = client.delete("/api/v1/project?workflow=csv")
+
+        assert response.status_code == 400
+        assert response.get_json() == {"error": UNDER_DEVELOPMENT.format("CSV")}
+        described = client.get("/api/v1/project").get_json()
+        assert described["project"]["token"] == "t1"
+        assert described["workflow"] == "rdf"
+        with open(state_file, encoding="utf-8") as handle:
+            assert handle.read() == before
+
+
+# ---------------------------------------------------------------------------
 # The state file: a project outlives the worker that opened it
 # ---------------------------------------------------------------------------
 
@@ -503,6 +790,7 @@ class TestAProjectOutlivesItsWorker:
 
         described = restarted.test_client().get("/api/v1/project").get_json()
         assert described["project"]["token"] == "t1"
+        assert described["workflow"] == "rdf"
         assert described["store"]["url"] == f"{PROJECT_STORE}/repositories/userRepo"
         context = restarted.config["APP_CONTEXT"]
         assert context["session_cache"].jsonld_mapping.name == "Shared fixture mapping"
@@ -563,26 +851,62 @@ class TestAProjectOutlivesItsWorker:
         "saved",
         [
             # The map no longer passes the validator (a stricter release).
-            {"version": 1, "token": "t", "mapping": {**valid_mapping(), "schema": 1}},
+            {"token": "t", "mapping": {**valid_mapping(), "schema": 1}},
             # Not a map at all.
-            {"version": 1, "token": "t", "mapping": ["a", "list"]},
+            {"token": "t", "mapping": ["a", "list"]},
             # Written by a release that kept it differently.
             {"version": 2, "token": "t", "mapping": valid_mapping()},
+            # A choice for a workflow this release has not built.
+            {"route": "standard", "workflow": "omop"},
+            # A store on a server the installation does not (or no longer)
+            # allow.
+            {
+                "token": "t",
+                "mapping": {
+                    **valid_mapping(),
+                    "endpoint": "https://elsewhere.example.net/repositories/aya",
+                },
+            },
         ],
-        ids=["invalid map", "not a map", "other version"],
+        ids=[
+            "invalid map",
+            "not a map",
+            "other version",
+            "workflow not built",
+            "store not allowed",
+        ],
     )
     def test_a_saved_project_this_release_cannot_open_means_no_project(
-        self, doubles, spa_dir, state_file, saved
+        self, doubles, spa_dir, state_file, saved, caplog
     ):
+        # Written by this run, so it is read, not set aside as an earlier
+        # run's choice.
         os.makedirs(os.path.dirname(state_file), exist_ok=True)
         with open(state_file, "w", encoding="utf-8") as handle:
-            json.dump(saved, handle)
+            json.dump({"version": 1, "run": project_service.RUN_ID, **saved}, handle)
 
         restarted = create_app(doubles.settings, spa_dir=str(spa_dir))
 
         assert restarted.config["APP_CONTEXT"]["project_service"].project is None
         described = restarted.test_client().get("/api/v1/project").get_json()
         assert described == NO_PROJECT
+        assert "could not be restored" in caplog.text
+
+    def test_a_saved_choice_that_names_no_workflow_is_rdfs(
+        self, doubles, spa_dir, state_file
+    ):
+        os.makedirs(os.path.dirname(state_file), exist_ok=True)
+        with open(state_file, "w", encoding="utf-8") as handle:
+            json.dump(
+                {"version": 1, "route": "standard", "run": project_service.RUN_ID},
+                handle,
+            )
+
+        restarted = create_app(doubles.settings, spa_dir=str(spa_dir))
+
+        assert (
+            restarted.test_client().get("/api/v1/project").get_json() == STANDARD_FLOW
+        )
 
     def test_an_app_with_its_own_project_service_uses_it(self, doubles, spa_dir):
         class Recording:
@@ -617,12 +941,10 @@ class TestTheStoreStatus:
         response = client.get("/api/v1/project/store-status")
 
         assert response.status_code == 200
-        # The test stack runs no launcher: the store is not Flyover's to stop.
         assert response.get_json() == {
             "state": "reachable",
             "reachable": True,
             "reason": "",
-            "managed": False,
             "store": CONFIGURED_STORE,
         }
         store.check_reachable.assert_called_once_with()
@@ -663,173 +985,40 @@ class TestTheStoreStatus:
             "state": "waiting",
             "reachable": False,
             "reason": "",
-            "managed": False,
             "store": CONFIGURED_STORE,
         }
         store.check_reachable.assert_not_called()
 
-    def test_the_stores_lifecycle_says_where_it_stands(self, make_app, lifecycle):
-        lifecycle.status.return_value = ("starting", "")
-        client = make_app(store_lifecycle=lifecycle).test_client()
+    def test_a_configured_store_that_is_not_there_says_how_to_start_it(
+        self, client, store
+    ):
+        # Flyover starts no store: the reason has to say who does.
         client.delete("/api/v1/project")
-        selection = client.application.config["APP_CONTEXT"]["store_selection"]
+        store.check_reachable.return_value = (False, STORE_NOT_REACHED)
 
         body = client.get("/api/v1/project/store-status").get_json()
 
-        assert body["state"] == "starting"
-        assert body["reachable"] is False
-        lifecycle.status.assert_called_once_with(selection.configured, True, ANY)
+        assert body["state"] == "unreachable"
+        assert body["reason"] == f"{STORE_NOT_REACHED} {START_THE_STORE}"
 
-
-# ---------------------------------------------------------------------------
-# POST /api/v1/project/store-start
-# ---------------------------------------------------------------------------
-
-
-class TestStartingTheStoreOnRequest:
-    @pytest.mark.route("POST", "/api/v1/project/store-start", "success")
-    def test_a_user_starts_the_chosen_store_and_hears_where_it_stands(
-        self, make_app, lifecycle
+    def test_a_projects_store_on_another_server_is_not_this_installations_to_start(
+        self, client, store
     ):
-        client = make_app(store_lifecycle=lifecycle).test_client()
-        selection = client.application.config["APP_CONTEXT"]["store_selection"]
+        _put(client)
+        store.check_reachable.return_value = (False, STORE_NOT_REACHED)
+
+        body = client.get("/api/v1/project/store-status").get_json()
+
+        assert body["store"]["external"] is True
+        assert body["reason"] == STORE_NOT_REACHED
+
+    def test_choosing_starts_nothing_and_no_route_starts_or_stops_a_store(self, client):
         client.delete("/api/v1/project")
-        lifecycle.ensure_started.reset_mock()
-        lifecycle.status.return_value = ("starting", "")
-
-        response = client.post("/api/v1/project/store-start")
-
-        assert response.status_code == 200
-        assert response.get_json() == {
-            "state": "starting",
-            "reachable": False,
-            "reason": "",
-            "managed": True,
-            "store": CONFIGURED_STORE,
-        }
-        lifecycle.ensure_started.assert_called_once_with(selection.configured)
-
-    @pytest.mark.route("POST", "/api/v1/project/store-start", "failure")
-    def test_before_anyone_chooses_there_is_nothing_to_start(self, make_app, lifecycle):
-        client = make_app(store_lifecycle=lifecycle).test_client()
-
-        response = client.post("/api/v1/project/store-start")
-
-        assert response.status_code == 409
-        assert response.get_json() == {
-            "error": "Choose a project, or continue without one, first."
-        }
-        lifecycle.ensure_started.assert_not_called()
-
-    def test_another_site_cannot_start_the_store(self, make_app, lifecycle):
-        client = make_app(store_lifecycle=lifecycle).test_client()
-        client.delete("/api/v1/project")
-        lifecycle.ensure_started.reset_mock()
-
-        response = client.post(
-            "/api/v1/project/store-start", headers={"Origin": "https://evil.example"}
-        )
-
-        assert response.status_code == 403
-        lifecycle.ensure_started.assert_not_called()
-
-
-# ---------------------------------------------------------------------------
-# POST /api/v1/project/store-stop
-# ---------------------------------------------------------------------------
-
-
-class TestStoppingTheStoreOnRequest:
-    @pytest.mark.route("POST", "/api/v1/project/store-stop", "success")
-    def test_a_user_leaving_stops_flyovers_store_and_hears_where_it_stands(
-        self, make_app, lifecycle
-    ):
-        client = make_app(store_lifecycle=lifecycle).test_client()
-        selection = client.application.config["APP_CONTEXT"]["store_selection"]
-        client.delete("/api/v1/project")
-        lifecycle.status.return_value = ("stopped", "The RDF store is not running.")
-
-        response = client.post("/api/v1/project/store-stop")
-
-        assert response.status_code == 200
-        assert response.get_json() == {
-            "state": "stopped",
-            "reachable": False,
-            "reason": "The RDF store is not running.",
-            "managed": True,
-            "store": CONFIGURED_STORE,
-        }
-        lifecycle.stop.assert_called_once_with(selection.current)
-
-    @pytest.mark.route("POST", "/api/v1/project/store-stop", "failure")
-    def test_a_store_flyover_does_not_run_is_left_as_it_is(self, make_app, lifecycle):
-        lifecycle.manages.return_value = False
-        client = make_app(store_lifecycle=lifecycle).test_client()
-
-        response = client.post("/api/v1/project/store-stop")
-
-        assert response.status_code == 409
-        assert response.get_json() == {
-            "error": "Flyover does not run this store, so it leaves it as it is."
-        }
-        lifecycle.stop.assert_not_called()
-
-    def test_a_stop_the_launcher_refuses_says_why(self, make_app, lifecycle):
-        lifecycle.stop.side_effect = LauncherError("The store launcher refused: busy")
-        client = make_app(store_lifecycle=lifecycle).test_client()
-
-        response = client.post("/api/v1/project/store-stop")
-
-        assert response.status_code == 502
-        assert response.get_json() == {"error": "The store launcher refused: busy"}
-
-    def test_another_site_cannot_stop_the_store(self, make_app, lifecycle):
-        client = make_app(store_lifecycle=lifecycle).test_client()
-
-        response = client.post(
-            "/api/v1/project/store-stop", headers={"Origin": "https://evil.example"}
-        )
-
-        assert response.status_code == 403
-        lifecycle.stop.assert_not_called()
-
-
-# ---------------------------------------------------------------------------
-# Starting the store a user chooses
-# ---------------------------------------------------------------------------
-
-
-class TestStartingTheChosenStore:
-    def test_choosing_the_standard_rdf_flow_starts_the_configured_store(
-        self, make_app, lifecycle
-    ):
-        client = make_app(store_lifecycle=lifecycle).test_client()
-        selection = client.application.config["APP_CONTEXT"]["store_selection"]
-
-        client.delete("/api/v1/project")
-
-        lifecycle.ensure_started.assert_called_once_with(selection.configured)
-
-    def test_opening_a_project_starts_its_store(self, make_app, lifecycle):
-        client = make_app(store_lifecycle=lifecycle).test_client()
-        selection = client.application.config["APP_CONTEXT"]["store_selection"]
-
         _put(client)
 
-        [(store,), _] = lifecycle.ensure_started.call_args
-        assert store == selection.current
-        assert store.base_url == PROJECT_STORE
-
-    def test_looking_checking_or_a_refused_map_starts_nothing(
-        self, make_app, lifecycle
-    ):
-        client = make_app(store_lifecycle=lifecycle).test_client()
-
-        client.get("/api/v1/project")
-        client.post("/api/v1/project/check", json={"mapping": valid_mapping()})
-        _put(client, mapping={"not": "a map"})
-
-        lifecycle.ensure_started.assert_not_called()
+        for path in ("/api/v1/project/store-start", "/api/v1/project/store-stop"):
+            assert client.post(path).status_code in (404, 405)
+        assert "store_lifecycle" not in client.application.config["APP_CONTEXT"]
 
     def test_with_a_project_open_its_store_is_the_one_described(self, client):
         _put(client)

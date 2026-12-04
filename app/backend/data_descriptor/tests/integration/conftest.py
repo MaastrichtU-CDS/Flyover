@@ -7,6 +7,7 @@ app wiring these fixtures hand to the tests.
 
 import copy
 import os
+import socket
 import sys
 import tempfile
 from pathlib import Path
@@ -22,6 +23,7 @@ from tests.integration.support import (  # noqa: E402
     TABLE,
     TABLE_COLUMNS,
     FakeCurl,
+    FakeNameService,
     FakeRdfStore,
     SessionCache,
     build_app,
@@ -39,6 +41,21 @@ def rdf_store():
     with responses.RequestsMock(assert_all_requests_are_fired=False) as mock:
         store.install(mock)
         yield store
+
+
+PROXY_SETTINGS = ("ALL_PROXY", "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY")
+
+
+@pytest.fixture(autouse=True)
+def name_service(monkeypatch) -> FakeNameService:
+    """The name service every integration test runs with: no test looks a
+    host up for real, nor sends a request through the machine's own proxy."""
+    service = FakeNameService()
+    monkeypatch.setattr(socket, "getaddrinfo", service.getaddrinfo)
+    for name in PROXY_SETTINGS:
+        monkeypatch.delenv(name, raising=False)
+        monkeypatch.delenv(name.lower(), raising=False)
+    return service
 
 
 @pytest.fixture

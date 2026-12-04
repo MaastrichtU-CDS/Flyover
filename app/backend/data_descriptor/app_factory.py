@@ -18,7 +18,8 @@ wiring production uses.
 import json
 import os
 from dataclasses import dataclass
-from typing import Any, Dict, Mapping, Optional
+from functools import partial
+from typing import Any, Dict, Mapping, Optional, Tuple
 from urllib.parse import urlsplit
 
 import gevent
@@ -37,11 +38,10 @@ from controllers import (
 )
 from services.describe_service import DescribeService
 from services.ingest_service import IngestService
+from services.map_sources import COMMON_MAP_HOSTS, MapSources
 from services.project_service import ProjectService, fetch_map
 from services.rdf_store_service import RDFStoreService
 from services.store_datasets import StoreDatasets
-from services.store_launcher import StoreLauncher
-from services.store_lifecycle import StoreLifecycle
 from services.store_selection import (
     SelectedStoreService,
     StoreAddress,
@@ -49,6 +49,7 @@ from services.store_selection import (
     pin_store,
 )
 from services.suggestions import SuggestionService
+from utils.allowed_hosts import parse_allowed_hosts
 from utils.response_compression import FlyoverCompress
 from utils.rdf_store_url import normalise_rdf_store_base_url
 from utils.session_helpers import get_semantic_map_for_annotation
@@ -73,10 +74,14 @@ class AppSettings:
             it, shown in the UI. Inside Docker the app reaches the store by
             its service name (``rdf-store``), which means nothing to a user;
             empty means the UI shows ``rdf_store_url``.
-        store_launcher_url: Where the stack's store launcher answers, which
-            starts the local store once a user chooses to work on it; empty
-            where the stack runs none, and then the store counts as running.
-        rdf_store_module: The launcher's name for the local RDF store.
+        allowed_store_hosts: The servers, besides the configured store's,
+            that a project's map may move the work to (and so send the data
+            to); none unless the installation names them.
+        allowed_map_hosts: The sites a project's map may be read from by
+            its web address: the common ones, unless the installation says
+            otherwise.
+        allow_private_map_hosts: Whether such a site may be on a private
+            network, as a hospital's own code hosting site is.
     """
 
     rdf_store_url: str
@@ -85,8 +90,9 @@ class AppSettings:
     child_dir: str
     upload_folder: str
     rdf_store_public_url: str = ""
-    store_launcher_url: str = ""
-    rdf_store_module: str = "rdf-store"
+    allowed_store_hosts: Tuple[str, ...] = ()
+    allowed_map_hosts: Tuple[str, ...] = COMMON_MAP_HOSTS
+    allow_private_map_hosts: bool = False
 
     @property
     def state_file(self) -> str:
@@ -106,10 +112,22 @@ class AppSettings:
         )
         repo = env.get("FLYOVER_REPOSITORY_NAME")
         public_url = (env.get("FLYOVER_RDF_STORE_PUBLIC_URL") or "").strip()
-        launcher = {
-            "store_launcher_url": (env.get("FLYOVER_STORE_LAUNCHER_URL") or "").strip(),
-            "rdf_store_module": (env.get("FLYOVER_RDF_STORE_MODULE") or "").strip()
-            or "rdf-store",
+        # What a project's map may make Flyover reach (see
+        # utils/allowed_hosts.py). An unset list keeps its default; one set
+        # to nothing allows nothing.
+        reach = {
+            "allowed_store_hosts": parse_allowed_hosts(
+                env.get("FLYOVER_ALLOWED_STORE_HOSTS")
+            ),
+            "allowed_map_hosts": parse_allowed_hosts(
+                env.get("FLYOVER_ALLOWED_MAP_HOSTS"), COMMON_MAP_HOSTS
+            ),
+            "allow_private_map_hosts": (
+                env.get("FLYOVER_ALLOW_PRIVATE_MAP_HOSTS") or ""
+            )
+            .strip()
+            .lower()
+            == "true",
         }
         if rdf_store_url and repo:
             # Assume it is running in Docker
@@ -121,7 +139,7 @@ class AppSettings:
                 child_dir=child_dir,
                 upload_folder=os.path.join(child_dir, "static", "files"),
                 rdf_store_public_url=normalise_rdf_store_base_url(public_url, repo),
-                **launcher,
+                **reach,
             )
         # Assume it is not running in Docker
         child_dir = "."
@@ -132,7 +150,7 @@ class AppSettings:
             child_dir=child_dir,
             upload_folder=os.path.join(child_dir, "static", "files"),
             rdf_store_public_url=normalise_rdf_store_base_url(public_url, "userRepo"),
-            **launcher,
+            **reach,
         )
 
 
@@ -237,7 +255,8 @@ def build_app_context(
                 settings.rdf_store_url,
                 settings.repo,
                 public_base_url=settings.rdf_store_public_url,
-            )
+            ),
+            allowed_hosts=settings.allowed_store_hosts,
         )
     )
     rdf_store_service = (
@@ -249,19 +268,6 @@ def build_app_context(
         overrides["project_service"]
         if "project_service" in overrides
         else ProjectService(session_cache, store_selection, settings.state_file)
-    )
-    store_lifecycle = (
-        overrides["store_lifecycle"]
-        if "store_lifecycle" in overrides
-        else StoreLifecycle(
-            store_selection,
-            (
-                StoreLauncher(settings.store_launcher_url)
-                if settings.store_launcher_url
-                else None
-            ),
-            module=settings.rdf_store_module,
-        )
     )
     suggestion_service = (
         overrides["suggestion_service"]
@@ -300,9 +306,6 @@ def build_app_context(
         "store_selection": store_selection,
         "rdf_store_service": rdf_store_service,
         "project_service": project_service,
-        # Starts the local store once a user chooses to work on it, and
-        # tells the status bar where the store stands.
-        "store_lifecycle": store_lifecycle,
         "upload_folder": settings.upload_folder,
         "root_dir": root_dir,
         "child_dir": child_dir,
@@ -349,7 +352,15 @@ def build_app_context(
         "get_semantic_map": lambda sc, database_key=None, table_key=None: (
             get_semantic_map_for_annotation(sc, database_key, table_key)
         ),
-        "fetch_map": fetch_map,
+        # A project's map from a web address, read only from where the
+        # installation allows.
+        "fetch_map": partial(
+            fetch_map,
+            sources=MapSources(
+                hosts=settings.allowed_map_hosts,
+                allow_private=settings.allow_private_map_hosts,
+            ),
+        ),
         # The datasets of a store (a store service), for the status bar's panel.
         "store_datasets": lambda store: StoreDatasets(store.rdf_store_url, store.repo),
     }

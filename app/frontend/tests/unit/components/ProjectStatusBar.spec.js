@@ -108,6 +108,25 @@ describe('ProjectStatusBar', () => {
     )
   })
 
+  it('says on hover that a store on another server gets the data', async () => {
+    const { wrapper } = mountBar({
+      store: {
+        kind: 'rdf-store',
+        repository: 'aya',
+        url: 'https://store.example.org/repositories/aya',
+        source: 'project',
+        note: '',
+        external: true,
+      },
+    })
+
+    expect(await tipOf(wrapper.find('#statusbar-store'))).toBe(
+      'https://store.example.org/repositories/aya\n' +
+        "Named by the open project's map.\n" +
+        "On another server than Flyover's configured store: the data is sent there."
+    )
+  })
+
   it('checks the connection again on a click', async () => {
     const { wrapper, project } = mountBar()
 
@@ -170,6 +189,137 @@ describe('ProjectStatusBar', () => {
     )
   })
 
+  describe("when the project's map names another place than the installation's store", () => {
+    // The store the installation is set up with, as its users reach it.
+    const BESIDE = {
+      ...CONFIGURED,
+      url: 'http://localhost:7200/repositories/userRepo',
+      mapEndpoint: '',
+      mismatch: '',
+    }
+
+    // The notice's own hover, in the step tiles' style.
+    async function noticeTip(wrapper) {
+      const notice = wrapper.find('#statusbar-mismatch')
+      await notice.trigger('focusin')
+      const tip = wrapper.find('#statusbar-store [role="tooltip"]')
+      expect(notice.attributes('aria-describedby')).toBe(tip.attributes('id'))
+      return tip.text()
+    }
+
+    it('says nothing while the two agree', () => {
+      const { wrapper } = mountBar({
+        store: { ...BESIDE, mapEndpoint: BESIDE.url },
+        configuredStore: BESIDE,
+      })
+
+      expect(wrapper.find('#statusbar-mismatch').exists()).toBe(false)
+      expect(reads(wrapper.find('#statusbar-store'))).toBe(
+        'RDF store · userRepo · Connection to the store: Connected'
+      )
+    })
+
+    it('says beside the store that Flyover works on another server than the configured one', async () => {
+      const { wrapper } = mountBar({
+        store: {
+          kind: 'rdf-store',
+          repository: 'aya',
+          url: 'https://store.example.org/repositories/aya',
+          source: 'project',
+          note: '',
+          external: true,
+          mapEndpoint: 'https://store.example.org/repositories/aya',
+          mismatch: 'server',
+        },
+        configuredStore: BESIDE,
+      })
+      const notice = wrapper.find('#statusbar-mismatch')
+
+      // Between the store and its connection.
+      expect(reads(wrapper.find('#statusbar-store'))).toBe(
+        'RDF store · aya Not the configured store · Connection to the store: Connected'
+      )
+      expect(notice.attributes('role')).toBe('note')
+      // The keyboard reaches its explanation too.
+      expect(notice.attributes('tabindex')).toBe('0')
+      expect(notice.find('i').attributes('aria-hidden')).toBe('true')
+      expect(await noticeTip(wrapper)).toBe(
+        "The project's map names a store on another server than Flyover's configured one, and Flyover works on the map's.\n" +
+          'The map: https://store.example.org/repositories/aya\n' +
+          'Configured: http://localhost:7200/repositories/userRepo'
+      )
+    })
+
+    it('says that the repository is not the configured one', async () => {
+      const { wrapper } = mountBar({
+        store: {
+          ...BESIDE,
+          repository: 'aya',
+          url: 'http://localhost:7200/repositories/aya',
+          source: 'project',
+          mapEndpoint: 'http://localhost:7200/repositories/aya',
+          mismatch: 'repository',
+        },
+        configuredStore: BESIDE,
+      })
+
+      expect(wrapper.find('#statusbar-mismatch').text()).toBe('Not the configured repository')
+      expect(await noticeTip(wrapper)).toContain(
+        'The map: http://localhost:7200/repositories/aya\nConfigured: http://localhost:7200/repositories/userRepo'
+      )
+    })
+
+    it("says that Flyover does not work at the address the map wrote", async () => {
+      const { wrapper } = mountBar({
+        store: {
+          ...BESIDE,
+          repository: 'aya',
+          url: 'http://localhost:7200/repositories/aya',
+          source: 'project',
+          mapEndpoint: 'http://localhost:7201/repositories/aya',
+          mismatch: 'address',
+        },
+        configuredStore: BESIDE,
+      })
+
+      expect(wrapper.find('#statusbar-mismatch').text()).toBe("Not the map's address")
+      expect(await noticeTip(wrapper)).toContain(
+        'The map: http://localhost:7201/repositories/aya\nFlyover works on: http://localhost:7200/repositories/aya'
+      )
+    })
+
+    it('keeps its hover apart from the store\'s own', async () => {
+      const { wrapper } = mountBar({
+        store: {
+          ...BESIDE,
+          source: 'project',
+          mapEndpoint: 'http://localhost:7201/repositories/userRepo',
+          mismatch: 'address',
+        },
+        configuredStore: BESIDE,
+      })
+
+      expect(await tipOf(wrapper.find('#statusbar-store'))).toBe(
+        "http://localhost:7200/repositories/userRepo\nNamed by the open project's map."
+      )
+      await wrapper.find('#statusbar-store .hover-tip').trigger('mouseleave')
+      await wrapper.find('#statusbar-mismatch').trigger('focusin')
+      expect(wrapper.findAll('#statusbar-store [role="tooltip"]')).toHaveLength(1)
+      await wrapper.find('#statusbar-mismatch').trigger('keydown', { key: 'Escape' })
+      expect(wrapper.find('#statusbar-store [role="tooltip"]').exists()).toBe(false)
+    })
+
+    it('says nothing while Flyover waits for a project choice', () => {
+      const { wrapper } = mountBar({
+        store: { ...BESIDE, mismatch: 'address', mapEndpoint: 'http://localhost:7201/repositories/userRepo' },
+        configuredStore: BESIDE,
+        storeStatus: { state: 'waiting', reason: '', checking: false },
+      })
+
+      expect(wrapper.find('#statusbar-mismatch').exists()).toBe(false)
+    })
+  })
+
   it('says when it has not heard from the server yet', async () => {
     const { wrapper } = mountBar({
       store: null,
@@ -190,7 +340,7 @@ describe('ProjectStatusBar', () => {
     expect(storePart.find('.statusbar-dot').exists()).toBe(false)
     expect(storePart.find('#statusbar-store-button').exists()).toBe(false)
     expect(await tipOf(storePart)).toBe(
-      'Flyover starts a store once you choose a project, or continue without one.'
+      'Flyover knows which store to work on once you choose a project, or continue without one.'
     )
   })
 
@@ -208,52 +358,29 @@ describe('ProjectStatusBar', () => {
     )
   })
 
-  it('says the store is starting, with the dots counting up', async () => {
+  it('says it is connecting until the first answer, with the dots counting up', async () => {
     vi.useFakeTimers()
     try {
       const { wrapper } = mountBar({
-        storeStatus: { state: 'starting', reason: '', checking: false },
+        storeStatus: { state: 'unknown', reason: '', checking: false },
       })
       const storePart = wrapper.find('#statusbar-store')
 
-      expect(reads(storePart)).toBe('RDF store · userRepo · Connection to the store: Starting.')
-      expect(storePart.find('.statusbar-dot').classes()).toContain('is-starting')
+      expect(reads(storePart)).toBe('RDF store · userRepo · Connection to the store: Connecting.')
+      expect(storePart.find('.statusbar-dot').classes()).toContain('is-unknown')
       await vi.advanceTimersByTimeAsync(400)
-      expect(reads(storePart)).toMatch(/Starting\.\.$/)
+      expect(reads(storePart)).toMatch(/Connecting\.\.$/)
       await vi.advanceTimersByTimeAsync(800)
-      expect(reads(storePart)).toMatch(/Starting\.$/)
+      expect(reads(storePart)).toMatch(/Connecting\.$/)
       // Screen readers hear the word, not the dots.
       expect(storePart.find('.statusbar-dots').attributes('aria-hidden')).toBe('true')
-      vi.useRealTimers()
-      expect(await tipOf(storePart)).toBe(
-        'http://rdf-store:7200/repositories/userRepo\nFlyover is starting the store; this can take a minute.'
-      )
     } finally {
       vi.useRealTimers()
     }
   })
 
-  it('says the store was stopped, with its reason and a button to start it', async () => {
-    const { wrapper, project } = mountBar({
-      storeStatus: {
-        state: 'stopped',
-        reason: 'The RDF store is not running: it was stopped.',
-        checking: false,
-      },
-    })
-    const start = vi.spyOn(project, 'startStore').mockResolvedValue()
-    const storePart = wrapper.find('#statusbar-store')
-
-    expect(reads(storePart)).toBe('RDF store · userRepo · Connection to the store: Stopped · Start')
-    expect(await tipOf(storePart)).toBe(
-      'http://rdf-store:7200/repositories/userRepo\nThe RDF store is not running: it was stopped.'
-    )
-    await wrapper.get('#statusbar-start').trigger('click')
-    expect(start).toHaveBeenCalledOnce()
-  })
-
-  it('offers no Start for a store that runs or that Flyover cannot start', () => {
-    for (const state of ['reachable', 'unreachable', 'starting']) {
+  it('offers nothing to start a store with: Flyover starts none', () => {
+    for (const state of ['reachable', 'unreachable', 'unknown']) {
       setActivePinia(createPinia())
       const { wrapper } = mountBar({ storeStatus: { state, reason: '', checking: false } })
       expect(wrapper.find('#statusbar-start').exists()).toBe(false)
@@ -275,7 +402,19 @@ describe('ProjectStatusBar', () => {
     expect(await tipOf(projectPart)).toContain('the standard RDF flow')
 
     await wrapper.find('#statusbar-switch').trigger('click')
-    expect(project.picker).toEqual({ open: true, mode: 'switch', target: null })
+    expect(project.picker).toEqual({ open: true, mode: 'switch', workflow: 'rdf', target: null })
+  })
+
+  it("names the workflow's own store and standard flow, as the workflow list does", async () => {
+    // Only RDF is built; nothing in the strip is RDF's own.
+    route.path = '/omop'
+    route.meta = { workflow: 'omop' }
+    const { wrapper } = mountBar()
+    const projectPart = wrapper.find('#statusbar-project')
+
+    expect(reads(wrapper.find('#statusbar-store'))).toMatch(/^OMOP database · userRepo · /)
+    expect(reads(projectPart)).toBe('No project · Choose a project · Exit OMOP')
+    expect(await tipOf(projectPart)).toContain('the standard OMOP flow')
   })
 
   it('offers to switch an open project', async () => {
@@ -382,27 +521,179 @@ describe('ProjectStatusBar', () => {
   })
 
   describe('on the home page', () => {
+    // The tab is in no workflow there, but what a user left is still loaded:
+    // the strip says so, and leads back to it.
+    const AYA_STORE = {
+      kind: 'rdf-store',
+      repository: 'aya',
+      url: 'http://rdf-store:7200/repositories/aya',
+      source: 'project',
+      note: '',
+    }
+    const AYA = { name: 'AYA mapping', version: '1.0.0', targetStandard: 'rdf' }
+    // As after "Exit RDF" with a project open and its store kept running.
+    const LEFT_A_PROJECT = {
+      project: AYA,
+      store: AYA_STORE,
+      route: 'project',
+      serverWorkflow: 'rdf',
+      lastWorkflow: 'rdf',
+    }
+
+    function mountHome(state = {}) {
+      return mountBar({ ready: true, ...state })
+    }
+
     beforeEach(() => {
       route.path = '/'
       route.meta = {}
     })
 
-    it('names neither store nor project, and asks for a workflow', () => {
-      const { wrapper } = mountBar({ project: { name: 'AYA mapping' } })
+    it('asks for a workflow when nothing was used yet', () => {
+      const { wrapper } = mountHome()
 
       expect(reads(wrapper)).toBe('Home · Choose a workflow to begin')
       expect(wrapper.find('#statusbar-home').exists()).toBe(true)
       expect(wrapper.find('#statusbar-store').exists()).toBe(false)
+      expect(wrapper.find('#statusbar-resume').exists()).toBe(false)
       expect(wrapper.find('#statusbar-project').exists()).toBe(false)
       expect(wrapper.find('#statusbar-exit').exists()).toBe(false)
     })
 
     it('does not wait for a store, whatever the server says', () => {
-      const { wrapper } = mountBar({
+      const { wrapper } = mountHome({
         storeStatus: { state: 'waiting', reason: '', checking: false },
       })
 
       expect(reads(wrapper)).toBe('Home · Choose a workflow to begin')
+    })
+
+    it('says nothing yet while the server has not answered', () => {
+      const { wrapper } = mountBar({ ready: false })
+
+      expect(reads(wrapper)).toBe('Home')
+    })
+
+    it('says which store and project are still loaded, and leads back to their workflow', async () => {
+      const { wrapper } = mountHome(LEFT_A_PROJECT)
+
+      expect(reads(wrapper.find('#statusbar-store'))).toBe(
+        'Home · RDF store · aya · Connection to the store: Connected'
+      )
+      expect(wrapper.find('#statusbar-home').text()).toBe('Home')
+      expect(wrapper.find('#statusbar-store .statusbar-dot').classes()).toContain('is-reachable')
+      expect(reads(wrapper.find('#statusbar-resume'))).toBe(
+        'Project: AYA mapping · v1.0.0 · Continue in RDF'
+      )
+      expect(wrapper.text()).not.toContain('Choose a workflow to begin')
+      expect(await tipOf(wrapper.find('#statusbar-store'))).toBe(
+        "http://rdf-store:7200/repositories/aya\nNamed by the open project's map."
+      )
+      expect(await tipOf(wrapper.find('#statusbar-resume'))).toBe(
+        'The project this browser remembers. Continue in RDF to go on with it, or to choose another.'
+      )
+    })
+
+    it('says there too when the store still loaded is not the configured one', () => {
+      const { wrapper } = mountHome({
+        ...LEFT_A_PROJECT,
+        store: {
+          ...AYA_STORE,
+          mapEndpoint: 'http://localhost:7200/repositories/aya',
+          mismatch: 'repository',
+        },
+      })
+
+      expect(reads(wrapper.find('#statusbar-store'))).toBe(
+        'Home · RDF store · aya Not the configured repository · Connection to the store: Connected'
+      )
+    })
+
+    it("leaves the workflow's own controls to the workflow", () => {
+      const { wrapper } = mountHome({
+        ...LEFT_A_PROJECT,
+        storeStatus: { state: 'unreachable', reason: 'The store does not answer.', checking: false },
+      })
+
+      // The store is named, with where it stands; its datasets are the
+      // workflow's.
+      expect(wrapper.find('#statusbar-connection').text()).toMatch(/Not connected$/)
+      expect(wrapper.find('#statusbar-store-button').exists()).toBe(false)
+      expect(wrapper.find('#statusbar-switch').exists()).toBe(false)
+      expect(wrapper.find('#statusbar-exit').exists()).toBe(false)
+      expect(wrapper.find('#statusbar-project').exists()).toBe(false)
+    })
+
+    it('goes back into the workflow through the pop-up, as its tile does', async () => {
+      const { wrapper, project } = mountHome(LEFT_A_PROJECT)
+
+      await wrapper.find('#statusbar-continue').trigger('click')
+
+      expect(project.picker).toEqual({
+        open: true,
+        mode: 'enter',
+        workflow: 'rdf',
+        target: '/rdf',
+      })
+      expect(router.push).not.toHaveBeenCalled()
+    })
+
+    it('says a workflow was left without a project', async () => {
+      const { wrapper } = mountHome({
+        route: 'standard',
+        serverWorkflow: 'rdf',
+        lastWorkflow: 'rdf',
+      })
+
+      expect(reads(wrapper.find('#statusbar-store'))).toBe(
+        'Home · RDF store · userRepo · Connection to the store: Connected'
+      )
+      expect(reads(wrapper.find('#statusbar-resume'))).toBe('No project · Continue in RDF')
+      expect(await tipOf(wrapper.find('#statusbar-resume'))).toBe(
+        'This browser remembers no project. Continue in RDF to go on without one, or to choose one.'
+      )
+    })
+
+    it('names the remembered project when the server no longer works on a store', () => {
+      // A server that restarted without its state: nobody has chosen yet.
+      const { wrapper } = mountHome({
+        project: AYA,
+        lastWorkflow: 'rdf',
+        storeStatus: { state: 'waiting', reason: '', checking: false },
+      })
+
+      expect(reads(wrapper)).toBe('Home Project: AYA mapping · v1.0.0 · Continue in RDF')
+      expect(wrapper.find('#statusbar-store').exists()).toBe(false)
+    })
+
+    it('leads back to the workflow of a project remembered from before the browser kept the last one', () => {
+      const { wrapper } = mountHome({ project: AYA })
+
+      expect(reads(wrapper.find('#statusbar-resume'))).toBe(
+        'Project: AYA mapping · v1.0.0 · Continue in RDF'
+      )
+    })
+
+    it("leads back to the workflow the server's choice is for, in a browser that knows nothing", () => {
+      const { wrapper } = mountHome({ route: 'standard', serverWorkflow: 'rdf' })
+
+      expect(reads(wrapper.find('#statusbar-resume'))).toBe('No project · Continue in RDF')
+    })
+
+    it('offers no project that is for another workflow than the one to go on with', () => {
+      const { wrapper } = mountHome({
+        project: { ...AYA, targetStandard: 'omop' },
+        lastWorkflow: 'rdf',
+      })
+
+      expect(reads(wrapper.find('#statusbar-resume'))).toBe('No project · Continue in RDF')
+    })
+
+    it('leads nowhere when the last workflow is not one that is built', () => {
+      const { wrapper } = mountHome({ lastWorkflow: 'omop' })
+
+      expect(reads(wrapper)).toBe('Home · Choose a workflow to begin')
+      expect(wrapper.find('#statusbar-resume').exists()).toBe(false)
     })
   })
 })

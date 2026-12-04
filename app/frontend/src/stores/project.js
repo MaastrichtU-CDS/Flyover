@@ -23,14 +23,21 @@ import { useSuggestionsStore } from '@/stores/suggestions'
 // the describe pages fill in, and a record of the project next to it; the
 // server holds the map and works on the store the map names
 // (/api/v1/project). A project survives reloads and restarts here, in
-// IndexedDB, and the pop-up offers it first when a user enters the RDF
-// workflow again.
+// IndexedDB, and the pop-up offers it first when a user enters its workflow
+// (the one its map's target standard names) again.
 //
 // Opening Flyover starts nothing: a tab enters a workflow from the home page
 // (or a link to one of its pages), and the pop-up asks for the project then.
-// Which workflow a tab is in lasts for the tab (sessionStorage); a tab inside
-// the RDF workflow keeps its project, or the standard RDF flow, going on a
-// server that lost it (a restart).
+// Every choice names the workflow it is for, and the server keeps it with
+// the choice. Which workflow a tab is in lasts for the tab (sessionStorage);
+// a tab inside a workflow keeps its project, or the workflow's standard
+// flow, going on a server that lost it (a restart) or that works in another
+// workflow.
+//
+// Back on the home page a tab is in no workflow, but what it left is still
+// there: the project this browser remembers, and the store the server works
+// on. The browser keeps which workflow it was last in (localStorage), so the
+// home page can say so and lead back to it (`resumeWorkflow`).
 
 const MAP_KEY = 'semantic_map'
 const PROJECT_KEY = 'project'
@@ -42,22 +49,17 @@ const STORE_ROWS = [
   'descriptive_info_details',
 ]
 const WORKFLOW = 'flyover.workflow'
+const LAST_WORKFLOW = 'flyover.lastWorkflow'
 const NOTICE = 'flyover.project.notice'
 const CHANNEL = 'flyover-project'
 // How often the status bar asks whether the store answers while the tab is
 // visible. A hidden tab does not ask, and asks as soon as it is shown again
 // when a check is due. Each check is one short request.
 export const STORE_CHECK_INTERVAL_MS = 60_000
-// How often it asks while the store starts, so the pages open soon after.
-export const STORE_START_CHECK_MS = 2_000
-// The states the server reports for the store (see store_lifecycle.py):
-// nobody chose yet, starting, someone stopped it, it answers, it does not,
-// or no database is in use (none yet; a later workflow may keep everything
-// in memory).
-const STORE_STATES = ['waiting', 'starting', 'stopped', 'reachable', 'unreachable', 'none']
-// States in which the store is not yet settled; 'unknown' is the browser's
-// own, until the first answer.
-const UNSETTLED_STATES = ['unknown', 'starting']
+// The states the server reports for the store: nobody chose yet, it
+// answers, it does not, or no database is in use (none yet; a later workflow
+// may keep everything in memory).
+const STORE_STATES = ['waiting', 'reachable', 'unreachable', 'none']
 
 function now() {
   return new Date().toISOString()
@@ -77,6 +79,22 @@ function setTabSetting(key, value) {
     else globalThis.sessionStorage?.setItem(key, value)
   } catch {
     // Storage may be blocked; the choice then lasts until the next reload.
+  }
+}
+
+function browserSetting(key) {
+  try {
+    return globalThis.localStorage?.getItem(key) ?? null
+  } catch {
+    return null
+  }
+}
+
+function setBrowserSetting(key, value) {
+  try {
+    globalThis.localStorage?.setItem(key, value)
+  } catch {
+    // Storage may be blocked; the home page then knows less of the last visit.
   }
 }
 
@@ -103,24 +121,26 @@ export const useProjectStore = defineStore('project', () => {
   // The store the app works on, and the one working without a project uses.
   const store = ref(null)
   const configuredStore = ref(null)
-  // What a user chose on the server: 'project', 'standard' (the standard RDF
-  // flow, without a project) or null while nobody has chosen.
+  // What a user chose on the server: 'project', 'standard' (the workflow's
+  // standard flow, without a project) or null while nobody has chosen.
   const route = ref(null)
+  // The workflow that choice is for, as the server keeps it.
+  const serverWorkflow = ref(null)
   // The store's last answer (state: unknown until the first one, then
-  // waiting | starting | stopped | reachable | unreachable | none) and
-  // whether a check is under way.
+  // waiting | reachable | unreachable | none) and whether a check is under
+  // way.
   const storeStatus = ref({ state: 'unknown', reason: '', checking: false })
-  // Whether Flyover may start and stop the store in use: its own local
-  // store, where the stack runs a launcher.
-  const storeManaged = ref(false)
   // How many answers about the store have come in, to wait for a fresh one.
   const storeAnswers = ref(0)
-  // The pop-up: 'enter' when a tab enters the RDF workflow, 'switch' from
-  // the status bar inside it. Opened from the home page, `target` is the
-  // workflow's page to go to once the tab has chosen.
-  const picker = ref({ open: false, mode: 'enter', target: null })
+  // The pop-up: 'enter' when a tab enters a workflow, 'switch' from the
+  // status bar inside it. `workflow` is the one the choice is for. Opened
+  // from the home page, `target` is the workflow's page to go to once the
+  // tab has chosen.
+  const picker = ref({ open: false, mode: 'enter', workflow: null, target: null })
   // The workflow this tab is in ('rdf'), or null on the home page.
   const workflow = ref(tabSetting(WORKFLOW))
+  // The workflow this browser was last in, in any tab and on any visit.
+  const lastWorkflow = ref(browserSetting(LAST_WORKFLOW))
   // The question an upload in a step raises, while it waits for the user:
   // { kind, check, fileName, edited } (see planUpload).
   const uploadQuestion = shallowRef(null)
@@ -132,16 +152,32 @@ export const useProjectStore = defineStore('project', () => {
   let statusRequest = 0
   let lastStatusCheck = 0
   let statusTimer = null
-  let quickTimer = null
 
   const name = computed(() => (project.value ? projectName(project.value) : ''))
   const version = computed(() => (project.value ? projectVersion(project.value) : ''))
+
+  // The workflow a user on the home page left work in, to go on with: the
+  // one this browser was last in; else the one its remembered project is
+  // for (a browser from before it kept the last one); else the one the
+  // server's choice is for. Null when there is nothing to go on with.
+  const resumeWorkflow = computed(
+    () =>
+      lastWorkflow.value ||
+      (project.value ? targetStandard(project.value) : null) ||
+      (route.value ? serverWorkflow.value : null) ||
+      null
+  )
+  // The remembered project, when it is that workflow's.
+  const resumeProject = computed(() =>
+    belongsTo(project.value, resumeWorkflow.value) ? project.value : null
+  )
 
   function applyServer(answer) {
     if (!answer) return
     store.value = answer.store ?? store.value
     configuredStore.value = answer.configuredStore ?? configuredStore.value
     if ('route' in answer) route.value = answer.route ?? null
+    if ('workflow' in answer) serverWorkflow.value = answer.workflow ?? null
     serverToken = answer.project?.token ?? null
   }
 
@@ -154,13 +190,31 @@ export const useProjectStore = defineStore('project', () => {
     }
   }
 
-  async function putProject(map, details, token) {
+  // The workflow a choice is for: the one named, else the tab's (RDF for a
+  // tab outside every workflow, as every choice was before).
+  function workflowOf(id) {
+    return id || workflow.value || DEFAULT_TARGET_STANDARD
+  }
+
+  // Whether `record`, a project, is `id`'s: its map targets that standard.
+  function belongsTo(record, id) {
+    return Boolean(record && id && targetStandard(record) === id)
+  }
+
+  async function putProject(map, details, token, workflowId) {
     const { data } = await api.put('/api/v1/project', {
       mapping: map,
       fileName: details.fileName || '',
       sourceUrl: details.sourceUrl || '',
       token,
+      workflow: workflowId,
     })
+    return data
+  }
+
+  // Work without a project, in `workflowId`'s standard flow.
+  async function deleteProject(workflowId) {
+    const { data } = await api.delete('/api/v1/project', { params: { workflow: workflowId } })
     return data
   }
 
@@ -192,10 +246,12 @@ export const useProjectStore = defineStore('project', () => {
   }
 
   // Bring the browser and the server to the same project. With `settle`, a
-  // tab inside the RDF workflow reopens the browser's project on a server
-  // that lost it (a restart), or closes a project this browser does not know
-  // when the tab works without one. A tab outside the workflow sends
-  // nothing, nor does a load without `settle` (another tab changed things).
+  // tab inside a workflow reopens the browser's project, if it is the
+  // workflow's, on a server that lost it (a restart), or, when the tab works
+  // without one, closes a project this browser does not know and tells a
+  // server that works in another workflow. A tab outside every workflow
+  // sends nothing, nor does a load without `settle` (another tab changed
+  // things).
   async function load({ settle = true } = {}) {
     const [record, held] = await Promise.all([readRow(PROJECT_KEY), readRow(MAP_KEY)])
     let mine = record?.data || null
@@ -208,10 +264,10 @@ export const useProjectStore = defineStore('project', () => {
         "The open project's map was no longer in this browser, so Flyover works without a project."
       )
     }
-    const inRdf = workflow.value === 'rdf'
-    if (settle && inRdf && mine && server && server.project?.token !== mine.token) {
+    const here = workflow.value
+    if (settle && belongsTo(mine, here) && server && server.project?.token !== mine.token) {
       try {
-        server = await putProject(held.data, mine, mine.token)
+        server = await putProject(held.data, mine, mine.token, here)
       } catch (e) {
         if (e?.response?.status === 400) {
           // The map no longer opens (a stricter release): keep it as a map
@@ -226,18 +282,26 @@ export const useProjectStore = defineStore('project', () => {
         }
       }
     }
-    // This tab works in the standard RDF flow: tell a server that has another
-    // project open, or that forgot the choice (a restart), so it closes the
-    // project and starts the store.
-    if (settle && inRdf && !mine && server && server.route !== 'standard') {
+    // This tab works in its workflow's standard flow: tell a server that has
+    // another project open, that forgot the choice (a restart) or that works
+    // in another workflow, so it closes the project and works on the
+    // configured store.
+    if (
+      settle &&
+      here &&
+      !belongsTo(mine, here) &&
+      server &&
+      (server.route !== 'standard' || server.workflow !== here)
+    ) {
       try {
-        const { data } = await api.delete('/api/v1/project')
-        server = data
+        server = await deleteProject(here)
       } catch {
         // The server keeps what it had; the status bar shows its store.
       }
     }
     project.value = mine
+    // Another tab may have entered a workflow since.
+    lastWorkflow.value = browserSetting(LAST_WORKFLOW)
     applyServer(server)
   }
 
@@ -288,8 +352,7 @@ export const useProjectStore = defineStore('project', () => {
   }
 
   // Ask where the store stands. Until the answer arrives, the last one
-  // stays shown; only the newest of overlapping checks counts. While the
-  // store starts, the next check follows soon.
+  // stays shown; only the newest of overlapping checks counts.
   async function refreshStoreStatus() {
     const request = ++statusRequest
     lastStatusCheck = Date.now()
@@ -310,45 +373,7 @@ export const useProjectStore = defineStore('project', () => {
     afterStoreAnswer(before)
   }
 
-  // Start the store in use at the user's request (the Start button): a store
-  // someone stopped stays stopped until a user asks.
-  async function startStore() {
-    const request = ++statusRequest
-    storeStatus.value = { ...storeStatus.value, checking: true }
-    const before = storeStatus.value.state
-    try {
-      const { data } = await api.post('/api/v1/project/store-start')
-      if (request !== statusRequest) return
-      takeStoreAnswer(data)
-    } catch (e) {
-      if (request !== statusRequest) return
-      storeStatus.value = { ...storeStatus.value, checking: false }
-      status.error(`Flyover could not start the store: ${errorMessage(e)}`)
-      return
-    }
-    afterStoreAnswer(before)
-  }
-
-  // Stop the store in use at the user's request, as they leave the workflow
-  // (see ExitWorkflowDialog): Flyover never stops a store on its own. Throws
-  // the API error, so the dialog can say why.
-  async function stopStore() {
-    const request = ++statusRequest
-    storeStatus.value = { ...storeStatus.value, checking: true }
-    const before = storeStatus.value.state
-    try {
-      const { data } = await api.post('/api/v1/project/store-stop')
-      if (request !== statusRequest) return
-      takeStoreAnswer(data)
-    } catch (e) {
-      if (request === statusRequest) storeStatus.value = { ...storeStatus.value, checking: false }
-      throw e
-    }
-    afterStoreAnswer(before)
-  }
-
-  // The server's answer about the store: its state, why, whether Flyover
-  // runs it, and the store.
+  // The server's answer about the store: its state, why, and the store.
   function takeStoreAnswer(data) {
     const state = STORE_STATES.includes(data?.state)
       ? data.state
@@ -356,7 +381,6 @@ export const useProjectStore = defineStore('project', () => {
         ? 'reachable'
         : 'unreachable'
     storeStatus.value = { state, reason: data?.reason || '', checking: false }
-    storeManaged.value = Boolean(data?.managed)
     if (data?.store) store.value = data.store
   }
 
@@ -365,27 +389,18 @@ export const useProjectStore = defineStore('project', () => {
     // A store that came back (or went) changes which steps have data to work
     // on: the step bar asks again.
     if (before !== 'unknown' && storeStatus.value.state !== before) refreshDataExists()
-    if (storeStatus.value.state === 'starting') checkAgainSoon()
   }
 
-  function checkAgainSoon() {
-    if (quickTimer) return
-    quickTimer = setTimeout(() => {
-      quickTimer = null
-      refreshStoreStatus()
-    }, STORE_START_CHECK_MS)
-  }
-
-  // Resolves, with the state, once a fresh answer says the store has
-  // settled: it answers, it does not, or nothing is to start. A step that
-  // moved Flyover to another store waits for it this way. A check under way
-  // counts as fresh: the change that came before it started it.
+  // Resolves, with the state, once a fresh answer says where the store
+  // stands: it answers, or it does not. A step that moved Flyover to another
+  // store waits for it this way. A check under way counts as fresh: the
+  // change that came before it started it.
   function whenStoreReady() {
     const since = storeAnswers.value
     if (!storeStatus.value.checking) refreshStoreStatus()
     return new Promise((resolve) => {
       const stop = watch(storeAnswers, (count) => {
-        if (count > since && !UNSETTLED_STATES.includes(storeStatus.value.state)) {
+        if (count > since) {
           stop()
           resolve(storeStatus.value.state)
         }
@@ -415,8 +430,6 @@ export const useProjectStore = defineStore('project', () => {
   function stopStatusChecks() {
     if (statusTimer) clearInterval(statusTimer)
     statusTimer = null
-    if (quickTimer) clearTimeout(quickTimer)
-    quickTimer = null
     if (typeof document !== 'undefined') {
       document.removeEventListener('visibilitychange', checkIfDue)
     }
@@ -434,42 +447,47 @@ export const useProjectStore = defineStore('project', () => {
     return { storeChanged }
   }
 
-  // Open `map` as the project, replacing any open project and any map this
-  // browser holds. Throws the API error when the server refuses the map.
-  async function openProject(map, { fileName = '', sourceUrl = '' } = {}) {
+  // Open `map` as the project of `workflow` (the tab's, unless named),
+  // replacing any open project and any map this browser holds. Throws the
+  // API error when the server refuses the map.
+  async function openProject(map, { fileName = '', sourceUrl = '', workflow: id } = {}) {
+    const chosen = workflowOf(id)
     const previousStore = store.value
-    const answer = await putProject(map, { fileName, sourceUrl }, newToken())
+    const answer = await putProject(map, { fileName, sourceUrl }, newToken(), chosen)
     const details = { ...answer.project, loadedFingerprint: fingerprint(map) }
     await db.saveData('metadata', { key: MAP_KEY, data: map, filename: fileName, timestamp: now() })
     await db.saveData('metadata', { key: PROJECT_KEY, data: details, timestamp: now() })
-    enterWorkflow('rdf')
+    enterWorkflow(chosen)
     project.value = details
     applyServer(answer)
     return settleChange(previousStore)
   }
 
-  // Work without a project: the server goes back to the configured store
-  // and the project's map leaves this browser.
-  async function leaveProject() {
+  // Work without a project in `workflow` (the tab's, unless named): the
+  // server goes back to the configured store and the project's map leaves
+  // this browser.
+  async function leaveProject({ workflow: id } = {}) {
+    const chosen = workflowOf(id)
     const previousStore = store.value
-    const { data } = await api.delete('/api/v1/project')
+    const data = await deleteProject(chosen)
     await db.deleteData('metadata', MAP_KEY)
     await db.deleteData('metadata', PROJECT_KEY)
-    enterWorkflow('rdf')
+    enterWorkflow(chosen)
     project.value = null
     applyServer(data)
     return settleChange(previousStore)
   }
 
-  // The choice to enter the RDF workflow without a project: the server
-  // hears it, closes a project still open from elsewhere, and starts the
-  // standard RDF flow's store if it is not running. The pop-up closes at
-  // once; the pages wait for the store.
-  async function continueWithoutProject() {
+  // The choice to enter `workflow` (the tab's, unless named) without a
+  // project: the server hears it, closes a project still open from
+  // elsewhere, and works on the standard flow's store. The pop-up closes at
+  // once; the pages wait for the store's first answer.
+  async function continueWithoutProject({ workflow: id } = {}) {
+    const chosen = workflowOf(id)
     const hadProject = Boolean(serverToken)
     const previousStore = store.value
-    const { data } = await api.delete('/api/v1/project')
-    enterWorkflow('rdf')
+    const data = await deleteProject(chosen)
+    enterWorkflow(chosen)
     applyServer(data)
     let storeChanged = false
     if (hadProject) {
@@ -595,7 +613,7 @@ export const useProjectStore = defineStore('project', () => {
       throw e
     }
     const standard = check?.valid ? targetStandard(check.project) : null
-    if (standard && standard !== (workflow.value || DEFAULT_TARGET_STANDARD)) {
+    if (standard && standard !== workflowOf()) {
       await ask({ kind: 'other-standard', check, fileName, edited: false, standard })
       return { go: false, opened: false, otherStandard: standard }
     }
@@ -615,8 +633,8 @@ export const useProjectStore = defineStore('project', () => {
     return openFromStep(map, fileName)
   }
 
-  // A step goes on with what it uploaded: on the project's store, which may
-  // first have to start.
+  // A step goes on with what it uploaded: on the project's store, once
+  // Flyover knows where that stands.
   async function openFromStep(map, fileName) {
     const changed = await openProject(map, { fileName })
     if (project.value?.targetStandardDeclared === false) status.info(ASSUMED_RDF_NOTE)
@@ -624,23 +642,25 @@ export const useProjectStore = defineStore('project', () => {
     return { go: true, opened: true, ...changed }
   }
 
-  // Enter the RDF workflow with the project this browser remembers. A
-  // server that still has it only makes sure its store runs (its work on
-  // the project stays); one that lost it (a restart) opens it again.
-  async function continueWithProject() {
+  // Enter `workflow` (the tab's, unless named) with the project this
+  // browser remembers. A server that still has it keeps its work on the
+  // project, and Flyover asks again where its store stands; one that lost it
+  // (a restart) opens it again.
+  async function continueWithProject({ workflow: id } = {}) {
+    const chosen = workflowOf(id)
     const record = project.value
     const held = await readRow(MAP_KEY)
     if (!record || !held?.data) {
       throw new Error("This browser no longer holds the project's map.")
     }
     if (serverToken === record.token) {
-      enterWorkflow('rdf')
-      await startStore()
+      enterWorkflow(chosen)
+      await refreshStoreStatus()
       return { storeChanged: false }
     }
     const previousStore = store.value
-    const answer = await putProject(held.data, record, record.token)
-    enterWorkflow('rdf')
+    const answer = await putProject(held.data, record, record.token, chosen)
+    enterWorkflow(chosen)
     applyServer(answer)
     return settleChange(previousStore, { mapChanged: false })
   }
@@ -650,18 +670,21 @@ export const useProjectStore = defineStore('project', () => {
   function enterWorkflow(id) {
     workflow.value = id
     setTabSetting(WORKFLOW, id)
+    lastWorkflow.value = id
+    setBrowserSetting(LAST_WORKFLOW, id)
   }
 
-  // Leave the workflow for the home page. The store keeps running, and the
-  // project stays remembered, to be offered first next time.
+  // Leave the workflow for the home page. The store is left as it is, and
+  // the project stays remembered, to be offered first next time.
   function exitWorkflow() {
     workflow.value = null
     setTabSetting(WORKFLOW, null)
     closePicker()
   }
 
-  function openPicker(mode = 'switch', { target = null } = {}) {
-    picker.value = { open: true, mode, target }
+  // `workflow`: the one the choice is for, the tab's unless named.
+  function openPicker(mode = 'switch', { workflow: id = null, target = null } = {}) {
+    picker.value = { open: true, mode, workflow: workflowOf(id), target }
   }
 
   function closePicker() {
@@ -674,18 +697,19 @@ export const useProjectStore = defineStore('project', () => {
     store,
     configuredStore,
     route,
+    serverWorkflow,
     storeStatus,
-    storeManaged,
     picker,
     workflow,
+    lastWorkflow,
+    resumeWorkflow,
+    resumeProject,
     uploadQuestion,
     name,
     version,
     init,
     load,
     refreshStoreStatus,
-    startStore,
-    stopStore,
     whenStoreReady,
     stopStatusChecks,
     openProject,

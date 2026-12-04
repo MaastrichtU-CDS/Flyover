@@ -9,7 +9,15 @@ project's working copy; the server keeps what it needs to work on it:
 - the map, as the session's map (``jsonld_mapping``), so the steps that read
   the session's map use the project's;
 - the RDF store the map's top-level ``endpoint`` names (the configured store
-  when it names none), so every step works on the project's data.
+  when it names none), so every step works on the project's data. A store
+  on another server only opens when the installation allows that server
+  (see ``services/store_selection.py``).
+
+Every choice is for a workflow: a project for the one its map's
+``targetStandard`` names, or working without one for the one the user
+entered. Only the RDF workflow is built, so every choice is RDF's for now;
+the server keeps the workflow with the choice, so the browser can tell
+whether the choice it finds is its own workflow's.
 
 Whenever the project changes, the server forgets what it worked out for the
 previous map: the annotation status, pasted LLM answers, suggestion jobs and
@@ -34,12 +42,18 @@ import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
-from urllib.parse import unquote, urlsplit
+from urllib.parse import unquote, urljoin, urlsplit
 
 import requests
 
 from loaders import JSONLDMapping
-from services.store_selection import StoreAddress, StoreSelection, store_for_endpoint
+from services.map_sources import MapSourceRefused, MapSources
+from services.store_selection import (
+    STORE_HOSTS_SETTING,
+    StoreAddress,
+    StoreNotAllowed,
+    StoreSelection,
+)
 from utils.raw_file_address import (
     ZenodoRecord,
     raw_file_address,
@@ -58,8 +72,9 @@ STATE_FILE_VERSION = 1
 # so requests shares the run; a restart of Flyover starts a new one.
 RUN_ID = uuid.uuid4().hex
 
-# What a user chose to work on: a project, or the standard RDF flow without
-# one. Until someone chooses, there is no route and Flyover waits.
+# What a user chose to work on: a project, or the workflow's standard flow
+# (the standard RDF flow) without one. Until someone chooses, there is no
+# route and Flyover waits.
 PROJECT_ROUTE = "project"
 STANDARD_ROUTE = "standard"
 
@@ -87,16 +102,21 @@ ENDPOINT_SUGGESTION = (
 
 # The standard a map's data is transformed to, which names the workflow that
 # uses it (the map's top-level ``targetStandard``; the map schema allows only
-# these). A map without one is an RDF map, as every map was before. Only the
-# RDF workflow runs, so only an RDF map opens as a project.
+# these). A map without one is an RDF map, as every map was before.
 TARGET_STANDARDS = ("rdf", "omop", "csv")
 DEFAULT_TARGET_STANDARD = "rdf"
-OPENABLE_TARGET_STANDARDS = ("rdf",)
 _STANDARD_NAMES = {
     "rdf": "RDF",
     "omop": "the OMOP common data model",
     "csv": "CSV files",
 }
+
+# The workflows, one per standard: a workflow's id is its standard's. A
+# choice is for one that is built; one that names none is RDF's, as every
+# choice was before.
+WORKFLOW_LABELS = {"rdf": "RDF", "omop": "OMOP", "csv": "CSV"}
+BUILT_WORKFLOWS = ("rdf",)
+DEFAULT_WORKFLOW = DEFAULT_TARGET_STANDARD
 
 
 class ProjectError(Exception):
@@ -129,6 +149,24 @@ def target_standard(mapping: Dict[str, Any]) -> Tuple[str, bool]:
     if isinstance(declared, str) and declared in TARGET_STANDARDS:
         return declared, True
     return DEFAULT_TARGET_STANDARD, False
+
+
+def chosen_workflow(value: Any) -> str:
+    """The workflow a choice is for: ``value``, or RDF when it names none.
+
+    Raises:
+        ProjectError: Flyover has no such workflow, or has not built it yet.
+    """
+    if value is None or value == "":
+        return DEFAULT_WORKFLOW
+    if not isinstance(value, str) or value not in WORKFLOW_LABELS:
+        raise ProjectError(f"Flyover has no workflow called {str(value)[:40]!r}.")
+    if value not in BUILT_WORKFLOWS:
+        raise ProjectError(
+            f"The {WORKFLOW_LABELS[value]} workflow is under development, so "
+            "Flyover cannot work in it yet."
+        )
+    return value
 
 
 def project_details(mapping: Dict[str, Any]) -> Dict[str, Any]:
@@ -187,8 +225,10 @@ class ProjectService:
         self._state_file = state_file
         self._run_id = run_id or RUN_ID
         self._project: Optional[OpenProject] = None
-        # The standard RDF flow, once chosen without a project.
+        # The workflow's standard flow, once chosen without a project.
         self._standard = False
+        # The workflow the choice is for; None while nobody has chosen.
+        self._workflow: Optional[str] = None
         # (mtime, size) of the state file as this process last read or wrote
         # it; None while there is none.
         self._seen: Optional[Tuple[int, int]] = None
@@ -200,15 +240,15 @@ class ProjectService:
     @property
     def route(self) -> Optional[str]:
         """What a user chose to work on: ``project``, ``standard`` (the
-        standard RDF flow, without a project), or None while nobody has
-        chosen. Flyover starts no store before someone chooses."""
+        workflow's standard flow, without a project), or None while nobody
+        has chosen. Flyover starts no store before someone chooses."""
         if self._project is not None:
             return PROJECT_ROUTE
         return STANDARD_ROUTE if self._standard else None
 
     def describe(self) -> Dict[str, Any]:
-        """The open project (None without one), the route chosen and the
-        store the app is on.
+        """The open project (None without one), the route chosen, the
+        workflow it is for and the store the app is on.
 
         ``configuredStore`` is the store working without a project uses, so
         the browser can say so while a project's own store is in use.
@@ -216,6 +256,7 @@ class ProjectService:
         return {
             "project": self._project.describe() if self._project else None,
             "route": self.route,
+            "workflow": self._workflow,
             "store": self._selection.current.describe(),
             "configuredStore": self._selection.configured.describe(),
         }
@@ -246,24 +287,28 @@ class ProjectService:
         file_name: str = "",
         source_url: str = "",
         token: str = "",
+        workflow: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """Work on ``mapping`` as the project from now on.
+        """Work on ``mapping`` as the project of ``workflow`` (RDF when it
+        names none) from now on.
 
         Opening replaces any open project, also one with the same schema (a
         site's filled-in map replacing the empty template it started from).
-        Only an RDF map opens: the RDF workflow is the one Flyover runs (the
-        browser offers to switch before it gets this far).
+        Only a map that targets the workflow's standard opens (the browser
+        offers to switch before it gets this far).
 
         Raises:
-            ProjectError: the map cannot be opened; nothing changed.
+            ProjectError: the workflow is not built, or the map cannot be
+                opened in it; nothing changed.
         """
+        workflow = chosen_workflow(workflow)
         store, parsed = self._examine(mapping)
         standard, _ = target_standard(mapping)
-        if standard not in OPENABLE_TARGET_STANDARDS:
+        if standard != workflow:
             raise ProjectError(
                 f"This JSON-LD targets {_STANDARD_NAMES[standard]} "
-                f'(its targetStandard is "{standard}"), so the RDF workflow '
-                "cannot open it as a project."
+                f'(its targetStandard is "{standard}"), so the '
+                f"{WORKFLOW_LABELS[workflow]} workflow cannot open it as a project."
             )
         project = OpenProject(
             token=_token(token),
@@ -276,22 +321,34 @@ class ProjectService:
         )
         self._apply(project)
         self._standard = False
-        self._write(project)
+        self._workflow = workflow
+        self._write(project, workflow)
         return self.describe()
 
-    def close(self) -> Dict[str, Any]:
-        """Work without a project, in the standard RDF flow: the configured
-        store, no project's map.
+    def close(self, workflow: Optional[str] = None) -> Dict[str, Any]:
+        """Work without a project in ``workflow`` (RDF when it names none),
+        in its standard flow: the configured store, no project's map.
 
-        It is also how a user chooses the standard RDF flow on entering the
-        RDF workflow.
+        It is also how a user chooses the standard flow on entering the
+        workflow.
         Without an open project there is nothing to close: the session keeps
         what the steps worked out without one (a map an upload put there).
+
+        Raises:
+            ProjectError: the workflow is not built; nothing changed.
         """
+        workflow = chosen_workflow(workflow)
         if self._project is not None:
             self._apply(None)
         self._standard = True
-        self._write_payload({"version": STATE_FILE_VERSION, "route": STANDARD_ROUTE})
+        self._workflow = workflow
+        self._write_payload(
+            {
+                "version": STATE_FILE_VERSION,
+                "route": STANDARD_ROUTE,
+                "workflow": workflow,
+            }
+        )
         return self.describe()
 
     def sync(self) -> None:
@@ -306,10 +363,10 @@ class ProjectService:
         if seen == self._seen:
             return
         self._seen = seen
-        project, standard = None, False
+        project, standard, workflow = None, False, None
         if seen is not None:
             try:
-                project, standard = self._read()
+                project, standard, workflow = self._read()
             except Exception:
                 logger.warning(
                     "The open project in %s could not be restored; waiting "
@@ -320,6 +377,7 @@ class ProjectService:
         if project != self._project:
             self._apply(project)
         self._standard = standard
+        self._workflow = workflow
 
     # ------------------------------------------------------------------
 
@@ -340,7 +398,29 @@ class ProjectService:
             raise ProjectError(f"The map could not be read: {error}") from None
         endpoint = mapping.get("endpoint")
         try:
-            store = store_for_endpoint(endpoint, self._selection.configured)
+            store = self._selection.for_endpoint(endpoint)
+        except StoreNotAllowed as refused:
+            shown = without_credentials(str(endpoint))
+            raise ProjectError(
+                "This installation does not allow the store the map's endpoint names.",
+                [
+                    {
+                        "path": "endpoint",
+                        "severity": "error",
+                        "message": (
+                            f"The endpoint {shown} is on {refused.host}, which is "
+                            "neither Flyover's configured store nor a server this "
+                            "installation lets a map send data to."
+                        ),
+                        "suggestion": (
+                            "Leave the endpoint empty to use Flyover's configured "
+                            "store, or ask whoever installed Flyover to add "
+                            f"{refused.host} to {STORE_HOSTS_SETTING}."
+                        ),
+                        "value": shown,
+                    }
+                ],
+            ) from None
         except ValueError as reason:
             shown = without_credentials(str(endpoint))
             raise ProjectError(
@@ -380,10 +460,11 @@ class ProjectService:
             return None
         return status.st_mtime_ns, status.st_size
 
-    def _write(self, project: OpenProject) -> None:
+    def _write(self, project: OpenProject, workflow: str) -> None:
         self._write_payload(
             {
                 "version": STATE_FILE_VERSION,
+                "workflow": workflow,
                 "token": project.token,
                 "fileName": project.file_name,
                 "sourceUrl": project.source_url,
@@ -402,10 +483,12 @@ class ProjectService:
         os.replace(partial, self._state_file)
         self._seen = self._signature()
 
-    def _read(self) -> Tuple[Optional[OpenProject], bool]:
-        """The project the file keeps, or (None, True) for the standard RDF
-        flow chosen without one; (None, False) for a choice an earlier run of
-        Flyover made, which a user has to make again."""
+    def _read(self) -> Tuple[Optional[OpenProject], bool, Optional[str]]:
+        """What the file keeps: the project (None without one), whether the
+        standard flow was chosen without one, and the workflow the choice is
+        for (a file that names none is RDF's). (None, False, None) for a
+        choice an earlier run of Flyover made, which a user has to make
+        again."""
         with open(self._state_file, encoding="utf-8") as handle:
             payload = json.load(handle)
         if payload.get("version") != STATE_FILE_VERSION:
@@ -414,9 +497,13 @@ class ProjectService:
             logger.info(
                 "The choice in %s is from an earlier run of Flyover", self._state_file
             )
-            return None, False
+            return None, False, None
+        try:
+            workflow = chosen_workflow(payload.get("workflow"))
+        except ProjectError as error:
+            raise ValueError(error.message) from None
         if "mapping" not in payload and payload.get("route") == STANDARD_ROUTE:
-            return None, True
+            return None, True, workflow
         store, parsed = self._examine(payload.get("mapping"))
         project = OpenProject(
             token=_token(payload.get("token")),
@@ -427,7 +514,7 @@ class ProjectService:
             store=store,
             parsed=parsed,
         )
-        return project, False
+        return project, False, workflow
 
 
 # ---------------------------------------------------------------------------
@@ -438,6 +525,8 @@ class ProjectService:
 MAX_FETCHED_MAP_BYTES = 20 * 1024 * 1024
 # Seconds to connect, and to wait between bytes once connected.
 FETCH_TIMEOUT = (5, 30)
+# How often an address may send Flyover on to another one.
+MAX_REDIRECTS = 5
 FETCH_ACCEPT = "application/ld+json, application/json;q=0.9, */*;q=0.1"
 # Zenodo's API answers application/ld+json with the record's schema.org
 # description, which lists no files.
@@ -463,9 +552,12 @@ FILE_FAILURES = {
     "timeout": "{The_file}, {address}, did not answer in time.",
     "unreachable": "Flyover could not reach {the_file}, {address}.",
     "too-large": "{The_file}, {address}, is larger than {limit} MB.",
+    "redirects": "{The_file}, {address}, sent Flyover on too many times.",
     "not-json": "{The_file}, {address}, is not JSON.",
     "not-map": "{The_file}, {address}, is not a JSON-LD map.",
 }
+# The reason of an address Flyover may not read (see services/map_sources.py).
+REFUSED = "refused"
 # Answers a visitor without access gets: not found, refused, or a sign-in
 # page instead of the file.
 NO_ACCESS_ANSWERS = (401, 403, 404)
@@ -488,8 +580,9 @@ class MapFetchError(Exception):
         self.message = message
         # False when the address itself is unusable, True when fetching failed.
         self.upstream = upstream
-        # What went wrong (status, timeout, unreachable, too-large, not-json
-        # or not-map), and the HTTP status for "status".
+        # What went wrong (status, timeout, unreachable, too-large, redirects,
+        # not-json, not-map, or refused: an address Flyover may not read),
+        # and the HTTP status for "status".
         self.reason = reason
         self.status = status
 
@@ -507,13 +600,21 @@ class MapFileChoice(Exception):
         self.choices = choices
 
 
-def fetch_map(url: str) -> Tuple[Dict[str, Any], str]:
+def fetch_map(
+    url: str, sources: Optional[MapSources] = None
+) -> Tuple[Dict[str, Any], str]:
     """The JSON-LD map at ``url``, and a file name to show for it.
 
     The server fetches the map, not the browser: a browser may only read
     another site's file when that site allows it, which institutional
     servers often do not. Only http(s) is fetched, with time and size
     limits; what comes back still has to pass the project check.
+
+    ``sources`` says which addresses may be read (the sites maps are
+    commonly shared on, unless the installation says otherwise; see
+    ``services/map_sources.py``). Every address Flyover reads has to pass
+    it: the one given, the raw file or the record's file it leads to, and
+    any address one of those sends Flyover on to.
 
     A link to a file's page on a code hosting site (Bitbucket, Forgejo,
     Gitea, GitHub, GitLab, SourceHut; see utils.raw_file_address) is read
@@ -526,10 +627,11 @@ def fetch_map(url: str) -> Tuple[Dict[str, Any], str]:
     holds several asks which one (MapFileChoice).
 
     Raises:
-        MapFetchError: the address is unusable, could not be fetched, or
-            did not return a JSON object.
+        MapFetchError: the address is unusable or may not be read, could not
+            be fetched, or did not return a JSON object.
         MapFileChoice: the address names a Zenodo record with several maps.
     """
+    sources = sources or MapSources()
     url = (url or "").strip()
     parts = urlsplit(url)
     if parts.scheme.lower() not in ("http", "https") or not parts.hostname:
@@ -539,27 +641,29 @@ def fetch_map(url: str) -> Tuple[Dict[str, Any], str]:
         )
     record = zenodo_record(url)
     if record is not None:
-        return _map_from_zenodo(record)
+        return _map_from_zenodo(record, sources)
     file_name = os.path.basename(unquote(parts.path)) or "map.jsonld"
     raw = raw_file_address(url)
     if raw is None:
-        return _fetch_json(url), file_name
+        return _fetch_json(url, sources), file_name
     try:
-        return _fetch_json(raw), file_name
+        return _fetch_json(raw, sources), file_name
     except MapFetchError as error:
         raw_error = error
     # A host that did not answer for the raw file will not for the page.
     if raw_error.reason not in ("timeout", "unreachable"):
         try:
-            return _fetch_json(url), file_name
+            return _fetch_json(url, sources), file_name
         except MapFetchError:
             pass
     raise _about_the_file(raw_error, raw, RAW_FILE, PRIVATE_HINT)
 
 
-def _map_from_zenodo(record: ZenodoRecord) -> Tuple[Dict[str, Any], str]:
+def _map_from_zenodo(
+    record: ZenodoRecord, sources: MapSources
+) -> Tuple[Dict[str, Any], str]:
     """The map in a Zenodo record, and its file name."""
-    files, shared = _zenodo_files(record)
+    files, shared = _zenodo_files(record, sources)
     for suffix, kind in MAP_FILE_KINDS:
         maps = [f for f in files if f["name"].lower().endswith(suffix)]
         if maps:
@@ -578,7 +682,7 @@ def _map_from_zenodo(record: ZenodoRecord) -> Tuple[Dict[str, Any], str]:
         )
     [only] = maps
     try:
-        mapping = _fetch_json(only["url"])
+        mapping = _fetch_json(only["url"], sources)
     except MapFetchError as error:
         raise _about_the_file(
             error, only["url"], ZENODO_FILE, RESTRICTED_HINT
@@ -586,7 +690,9 @@ def _map_from_zenodo(record: ZenodoRecord) -> Tuple[Dict[str, Any], str]:
     return mapping, os.path.basename(only["name"])
 
 
-def _zenodo_files(record: ZenodoRecord) -> Tuple[List[Dict[str, Any]], bool]:
+def _zenodo_files(
+    record: ZenodoRecord, sources: MapSources
+) -> Tuple[List[Dict[str, Any]], bool]:
     """The files of a Zenodo record, as ``{"name", "url", "size"}``, and
     whether the record shares its files openly.
 
@@ -595,7 +701,7 @@ def _zenodo_files(record: ZenodoRecord) -> Tuple[List[Dict[str, Any]], bool]:
     Zenodo runs on, keeps them under ``entries``.
     """
     try:
-        body = _fetch_json(record.api_address, accept=ZENODO_ACCEPT)
+        body = _fetch_json(record.api_address, sources, accept=ZENODO_ACCEPT)
     except MapFetchError as error:
         raise _about_zenodo(error, record) from None
     version = str(body.get("id") or "")
@@ -627,7 +733,10 @@ def _zenodo_files(record: ZenodoRecord) -> Tuple[List[Dict[str, Any]], bool]:
 
 
 def _about_zenodo(error: MapFetchError, record: ZenodoRecord) -> MapFetchError:
-    """``error``, met asking Zenodo's API for ``record``, worded about it."""
+    """``error``, met asking Zenodo's API for ``record``, worded about it.
+    An address Flyover may not read says so itself."""
+    if error.reason == REFUSED:
+        return error
     number = record.record_id
     if error.status == 404:
         message = f"Zenodo has no record {number}."
@@ -644,40 +753,15 @@ def _about_zenodo(error: MapFetchError, record: ZenodoRecord) -> MapFetchError:
     return MapFetchError(message, reason=error.reason, status=error.status)
 
 
-def _fetch_json(url: str, accept: str = FETCH_ACCEPT) -> Dict[str, Any]:
+def _fetch_json(
+    url: str, sources: MapSources, accept: str = FETCH_ACCEPT
+) -> Dict[str, Any]:
     """The JSON object at ``url``.
 
     Raises:
         MapFetchError: with the reason, worded about "that address".
     """
-    try:
-        with requests.get(
-            url, timeout=FETCH_TIMEOUT, stream=True, headers={"Accept": accept}
-        ) as response:
-            if response.status_code != 200:
-                raise MapFetchError(
-                    f"The address answered with HTTP {response.status_code}.",
-                    reason="status",
-                    status=response.status_code,
-                )
-            declared = response.headers.get("Content-Length", "")
-            if declared.isdigit() and int(declared) > MAX_FETCHED_MAP_BYTES:
-                raise _too_large()
-            received = bytearray()
-            for chunk in response.iter_content(64 * 1024):
-                received.extend(chunk)
-                if len(received) > MAX_FETCHED_MAP_BYTES:
-                    raise _too_large()
-    except requests.Timeout:
-        raise MapFetchError(
-            "The address did not answer in time.", reason="timeout"
-        ) from None
-    except requests.RequestException as error:
-        # The error repeats the URL, which may carry credentials.
-        logger.info("Fetching a map failed (%s)", type(error).__name__)
-        raise MapFetchError(
-            "Flyover could not reach that address.", reason="unreachable"
-        ) from None
+    received = _read(url, sources, accept)
     try:
         mapping = json.loads(bytes(received).decode("utf-8-sig"))
     except (UnicodeDecodeError, ValueError):
@@ -692,12 +776,85 @@ def _fetch_json(url: str, accept: str = FETCH_ACCEPT) -> Dict[str, Any]:
     return mapping
 
 
+def _read(url: str, sources: MapSources, accept: str) -> bytearray:
+    """What ``url`` returns, following where it sends Flyover on to.
+
+    Every address is checked against ``sources`` before it is asked, and
+    Flyover follows by hand: left to ``requests``, an allowed address could
+    send it on to one it must not read.
+    """
+    address = url
+    try:
+        for hop in range(MAX_REDIRECTS + 1):
+            _check_source(address, sources, sent_on=hop > 0)
+            with requests.get(
+                address,
+                timeout=FETCH_TIMEOUT,
+                stream=True,
+                headers={"Accept": accept},
+                allow_redirects=False,
+            ) as response:
+                if response.is_redirect:
+                    address = urljoin(address, response.headers["Location"])
+                    continue
+                if response.status_code != 200:
+                    raise MapFetchError(
+                        f"The address answered with HTTP {response.status_code}.",
+                        reason="status",
+                        status=response.status_code,
+                    )
+                declared = response.headers.get("Content-Length", "")
+                if declared.isdigit() and int(declared) > MAX_FETCHED_MAP_BYTES:
+                    raise _too_large()
+                received = bytearray()
+                for chunk in response.iter_content(64 * 1024):
+                    received.extend(chunk)
+                    if len(received) > MAX_FETCHED_MAP_BYTES:
+                        raise _too_large()
+                return received
+    except requests.Timeout:
+        raise MapFetchError(
+            "The address did not answer in time.", reason="timeout"
+        ) from None
+    except requests.RequestException as error:
+        # The error repeats the URL, which may carry credentials.
+        logger.info("Fetching a map failed (%s)", type(error).__name__)
+        raise MapFetchError(
+            "Flyover could not reach that address.", reason="unreachable"
+        ) from None
+    raise MapFetchError(
+        "The address sent Flyover on to another one too many times.",
+        reason="redirects",
+    )
+
+
+def _check_source(address: str, sources: MapSources, sent_on: bool) -> None:
+    """Pass when Flyover may read ``address``; ``sent_on`` says another
+    address led to it.
+
+    Raises:
+        MapFetchError: Flyover may not read it, with why.
+    """
+    try:
+        sources.check(address)
+    except MapSourceRefused as refused:
+        message = refused.message
+        if sent_on:
+            message = (
+                "That address sends Flyover on to "
+                f"{shown_address(address)}. {message}"
+            )
+        raise MapFetchError(message, upstream=False, reason=REFUSED) from None
+
+
 def _about_the_file(
     error: MapFetchError, address: str, the_file: str, hint: str
 ) -> MapFetchError:
     """``error``, met fetching the file at ``address`` that a page or record
     led to, worded about that file; ``hint`` follows when access was
-    refused."""
+    refused. An address Flyover may not read says so itself."""
+    if error.reason == REFUSED:
+        return error
     message = FILE_FAILURES[error.reason].format(
         The_file=the_file[0].upper() + the_file[1:],
         the_file=the_file,

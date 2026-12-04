@@ -1,50 +1,41 @@
 <script setup>
 import { computed } from 'vue'
-import { storeToRefs } from 'pinia'
+import { useRoute } from 'vue-router'
 import { useCyclingDots } from '@/composables/useCyclingDots'
-import { useProjectStore } from '@/stores/project'
+import { workflowById } from '@/lib/workflows'
 
-// What a page that needs the store shows in its place until the store is
-// there: Flyover waits for a project choice, the store starts, Flyover
-// connects to it, or someone stopped it (then with a button to start it).
-// The page opens once the store has settled (see App.vue).
+// What a page that needs the store shows in its place until Flyover knows
+// where the store stands: it waits for a project choice, or it connects to
+// the store. The page opens once the store has answered, or has not (see
+// App.vue).
 
 const props = defineProps({
-  // waiting | starting | connecting | stopped
+  // waiting | connecting
   reason: { type: String, required: true },
 })
 
-const projectStore = useProjectStore()
-const { storeStatus } = storeToRefs(projectStore)
+const route = useRoute()
 
-const MESSAGES = {
-  waiting: {
-    icon: 'fa-hourglass-half',
-    title: 'Waiting for a project choice',
-    detail: 'Choose a project, or continue without one, and this page opens.',
-    underWay: false,
-  },
-  starting: {
-    icon: 'fa-power-off',
-    title: 'Starting the RDF store',
-    detail: 'This can take a minute. The page opens once the store answers.',
-    underWay: true,
-  },
-  connecting: {
-    icon: 'fa-plug',
-    title: 'Connecting to the RDF store',
-    detail: '',
-    underWay: true,
-  },
-  stopped: {
-    icon: 'fa-circle-stop',
-    title: 'The RDF store is not running',
-    detail: 'It was stopped, and Flyover leaves a stopped store alone. Start it to open this page.',
-    underWay: false,
-  },
-}
+// The store of the workflow whose page waits, as the workflow list names it.
+const storeLabel = computed(() => workflowById(route.meta?.workflow)?.storeLabel || 'store')
 
-const message = computed(() => MESSAGES[props.reason] || MESSAGES.connecting)
+const message = computed(() => {
+  const messages = {
+    waiting: {
+      icon: 'fa-hourglass-half',
+      title: 'Waiting for a project choice',
+      detail: 'Choose a project, or continue without one, and this page opens.',
+      underWay: false,
+    },
+    connecting: {
+      icon: 'fa-plug',
+      title: `Connecting to the ${storeLabel.value}`,
+      detail: '',
+      underWay: true,
+    },
+  }
+  return messages[props.reason] || messages.connecting
+})
 const dots = useCyclingDots(() => message.value.underWay)
 </script>
 
@@ -72,15 +63,6 @@ const dots = useCyclingDots(() => message.value.underWay)
       >
         {{ message.detail }}
       </p>
-      <button
-        v-if="reason === 'stopped'"
-        type="button"
-        class="btn btn-primary btn-sm mt-2"
-        :disabled="storeStatus.checking"
-        @click="projectStore.startStore()"
-      >
-        <i class="fas fa-play" /> Start the RDF store
-      </button>
     </div>
   </div>
 </template>

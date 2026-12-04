@@ -3,12 +3,15 @@ import {
   canonicalJson,
   downloadName,
   fingerprint,
+  isExternalStore,
   mapDetails,
   newToken,
   projectName,
   projectVersion,
   sameProject,
   sameStore,
+  storeHost,
+  storeMismatch,
   targetStandard,
 } from '@/lib/project'
 
@@ -111,6 +114,125 @@ describe('sameStore', () => {
     expect(sameStore(store, { ...store, source: 'project' })).toBe(true)
     expect(sameStore(store, { ...store, repository: 'aya' })).toBe(false)
     expect(sameStore(store, null)).toBe(false)
+  })
+})
+
+describe('isExternalStore', () => {
+  it('takes the server at its word, and nothing else as a yes', () => {
+    expect(isExternalStore({ external: true })).toBe(true)
+    expect(isExternalStore({ external: false })).toBe(false)
+    // An older server, or no store at all, says nothing.
+    expect(isExternalStore({ url: 'https://store.example.org/repositories/aya' })).toBe(false)
+    expect(isExternalStore({ external: 'true' })).toBe(false)
+    expect(isExternalStore(null)).toBe(false)
+  })
+})
+
+describe('storeMismatch', () => {
+  const configured = {
+    url: 'http://localhost:7200/repositories/userRepo',
+    repository: 'userRepo',
+    source: 'configured',
+  }
+
+  it('says nothing when the map and the installation agree, or no map named a place', () => {
+    expect(storeMismatch({ ...configured, mismatch: '', mapEndpoint: '' }, configured)).toBeNull()
+    expect(
+      storeMismatch({ ...configured, mismatch: '', mapEndpoint: configured.url }, configured)
+    ).toBeNull()
+    // An older server, or no store at all, says nothing.
+    expect(storeMismatch(configured, configured)).toBeNull()
+    expect(storeMismatch(null, configured)).toBeNull()
+  })
+
+  it('says nothing for a kind it does not know', () => {
+    expect(storeMismatch({ mismatch: 'planet' }, configured)).toBeNull()
+    expect(storeMismatch({ mismatch: 'constructor' }, configured)).toBeNull()
+    expect(storeMismatch({ mismatch: true }, configured)).toBeNull()
+  })
+
+  it('names a store on another server, with both addresses', () => {
+    const store = {
+      url: 'https://store.example.org/repositories/aya',
+      repository: 'aya',
+      source: 'project',
+      external: true,
+      mapEndpoint: 'https://store.example.org/repositories/aya',
+      mismatch: 'server',
+    }
+
+    expect(storeMismatch(store, configured)).toEqual({
+      kind: 'server',
+      label: 'Not the configured store',
+      tip:
+        "The project's map names a store on another server than Flyover's configured one, and Flyover works on the map's.\n" +
+        'The map: https://store.example.org/repositories/aya\n' +
+        'Configured: http://localhost:7200/repositories/userRepo',
+    })
+  })
+
+  it('names another repository on the configured store', () => {
+    const store = {
+      url: 'http://localhost:7200/repositories/aya',
+      repository: 'aya',
+      source: 'project',
+      mapEndpoint: 'http://localhost:7200/repositories/aya',
+      mismatch: 'repository',
+    }
+
+    expect(storeMismatch(store, configured)).toEqual({
+      kind: 'repository',
+      label: 'Not the configured repository',
+      tip:
+        "The project's map names another repository than Flyover's configured one, and Flyover works on the map's.\n" +
+        'The map: http://localhost:7200/repositories/aya\n' +
+        'Configured: http://localhost:7200/repositories/userRepo',
+    })
+  })
+
+  it('names an address on this machine that Flyover reads as its configured store', () => {
+    const store = {
+      url: 'http://localhost:7200/repositories/aya',
+      repository: 'aya',
+      source: 'project',
+      mapEndpoint: 'http://localhost:7201/repositories/aya',
+      mismatch: 'address',
+    }
+
+    expect(storeMismatch(store, configured)).toEqual({
+      kind: 'address',
+      label: "Not the map's address",
+      tip:
+        "The project's map names an address on this machine that is not the configured store's, so Flyover works on its configured store, with the map's repository.\n" +
+        'The map: http://localhost:7201/repositories/aya\n' +
+        'Flyover works on: http://localhost:7200/repositories/aya',
+    })
+  })
+
+  it('leaves out an address it was not told', () => {
+    expect(storeMismatch({ mismatch: 'server' }, null).tip).toBe(
+      "The project's map names a store on another server than Flyover's configured one, and Flyover works on the map's."
+    )
+    expect(storeMismatch({ mismatch: 'address', mapEndpoint: ' ' }, configured).tip).toBe(
+      "The project's map names an address on this machine that is not the configured store's, so Flyover works on its configured store, with the map's repository."
+    )
+  })
+})
+
+describe('storeHost', () => {
+  it.each([
+    ['https://store.example.org/repositories/aya', 'store.example.org'],
+    ['http://store.example.org:7200/repositories/aya', 'store.example.org:7200'],
+    ['https://STORE.example.org:443/repositories/aya', 'store.example.org'],
+    ['http://[2001:db8::7]:7200/repositories/aya', '[2001:db8::7]:7200'],
+  ])('names the server of %s as %s', (url, host) => {
+    expect(storeHost({ url })).toBe(host)
+  })
+
+  it('shows an address it cannot read as it is, and nothing for none', () => {
+    expect(storeHost({ url: ' not an address ' })).toBe('not an address')
+    expect(storeHost({})).toBe('')
+    expect(storeHost(null)).toBe('')
   })
 })
 

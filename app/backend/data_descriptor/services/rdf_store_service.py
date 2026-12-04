@@ -28,6 +28,8 @@ logger = logging.getLogger(__name__)
 # The status bar checks the store whenever a page opens: a store that is down
 # must not hold the page up for long.
 REACHABILITY_TIMEOUT_SECONDS = 3.0
+# What a store that could not be connected to at all is said to be.
+STORE_NOT_REACHED = "Currently, the store cannot be reached by Flyover."
 
 
 def _in_source_order(columns: Iterable[Tuple[str, Any]]) -> List[str]:
@@ -117,7 +119,7 @@ class RDFStoreService:
                 self.repo,
                 type(error).__name__,
             )
-            return False, "Currently, the store cannot be reached by Flyover."
+            return False, STORE_NOT_REACHED
         status = response.status_code
         if status == 404:
             return False, f"The store has no repository named {self.repo!r}."

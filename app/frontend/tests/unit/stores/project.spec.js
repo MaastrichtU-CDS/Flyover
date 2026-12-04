@@ -1,4 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
+import { flushPromises } from '@vue/test-utils'
 import { setActivePinia, createPinia } from 'pinia'
 
 // The project store keeps the browser and the server on the same project:
@@ -28,7 +29,7 @@ vi.mock('@/composables/useNavigation', () => ({
 import api from '@/services/api'
 import { refreshDataExists } from '@/composables/useNavigation'
 import { ASSUMED_RDF_NOTE, fingerprint } from '@/lib/project'
-import { STORE_START_CHECK_MS, useProjectStore } from '@/stores/project'
+import { useProjectStore } from '@/stores/project'
 import { useStatusStore } from '@/stores/status'
 import { useSuggestionsStore } from '@/stores/suggestions'
 
@@ -45,6 +46,7 @@ const PROJECT_STORE = {
   url: 'https://store.example.org/repositories/aya',
   source: 'project',
   note: '',
+  external: true,
 }
 const MAP = {
   name: 'AYA mapping',
@@ -74,6 +76,11 @@ function serverWith(project, store = project ? PROJECT_STORE : CONFIGURED) {
   return { project, store, configuredStore: CONFIGURED }
 }
 
+// The server's answer once a choice was made: its route and workflow too.
+function chosen(project, workflow = 'rdf') {
+  return { ...serverWith(project), route: project ? 'project' : 'standard', workflow }
+}
+
 // What the server answers: its project, the store status, a PUT echoing the
 // token it was sent, a DELETE closing it.
 function serve({ project = null, reachable = true } = {}) {
@@ -99,11 +106,11 @@ function serve({ project = null, reachable = true } = {}) {
       schemaId: body.mapping.schema['@id'],
       schemaName: body.mapping.schema.name,
     })
-    return { data: serverWith(current) }
+    return { data: chosen(current, body.workflow) }
   })
-  api.delete.mockImplementation(async () => {
+  api.delete.mockImplementation(async (url, config) => {
     current = null
-    return { data: serverWith(null) }
+    return { data: chosen(null, config?.params?.workflow) }
   })
 }
 
@@ -138,6 +145,7 @@ describe('the project store', () => {
     setActivePinia(createPinia())
     rows.clear()
     sessionStorage.clear()
+    localStorage.clear()
     vi.clearAllMocks()
     FakeChannel.all = []
     vi.stubGlobal('BroadcastChannel', FakeChannel)
@@ -204,8 +212,23 @@ describe('the project store', () => {
         fileName: 'aya.jsonld',
         sourceUrl: '',
         token: 't1',
+        workflow: 'rdf',
       })
       expect(project.store).toEqual(PROJECT_STORE)
+    })
+
+    it("reopens the browser's project only in the workflow its map targets", async () => {
+      // An OMOP project (once OMOP opens) is not the RDF tab's: the tab works
+      // without one, and the server hears so.
+      inRdf()
+      holdProject('t1')
+      rows.get('project').data.targetStandard = 'omop'
+      const project = useProjectStore()
+
+      await project.init()
+
+      expect(api.put).not.toHaveBeenCalled()
+      expect(api.delete).toHaveBeenCalledWith('/api/v1/project', { params: { workflow: 'rdf' } })
     })
 
     it('sends the working copy as it is now, describe answers included', async () => {
@@ -235,7 +258,7 @@ describe('the project store', () => {
       expect(rows.has('semantic_map')).toBe(true)
       expect(useStatusStore().messages[0].text).toContain('could not reopen the project')
       // The tab goes on in the standard RDF flow, which the server hears.
-      expect(api.delete).toHaveBeenCalledWith('/api/v1/project')
+      expect(api.delete).toHaveBeenCalledWith('/api/v1/project', { params: { workflow: 'rdf' } })
     })
 
     it('hands nothing back for a tab outside the workflow, and offers the project later', async () => {
@@ -268,7 +291,7 @@ describe('the project store', () => {
 
       await project.init()
 
-      expect(api.delete).toHaveBeenCalledWith('/api/v1/project')
+      expect(api.delete).toHaveBeenCalledWith('/api/v1/project', { params: { workflow: 'rdf' } })
       expect(project.store).toEqual(CONFIGURED)
     })
 
@@ -383,7 +406,7 @@ describe('the project store', () => {
 
       const result = await project.leaveProject()
 
-      expect(api.delete).toHaveBeenCalledWith('/api/v1/project')
+      expect(api.delete).toHaveBeenCalledWith('/api/v1/project', { params: { workflow: 'rdf' } })
       expect(rows.has('semantic_map')).toBe(false)
       expect(rows.has('project')).toBe(false)
       expect(project.project).toBe(null)
@@ -403,7 +426,7 @@ describe('the project store', () => {
       await project.continueWithoutProject()
 
       // The server starts the standard RDF flow's store when it hears it.
-      expect(api.delete).toHaveBeenCalledWith('/api/v1/project')
+      expect(api.delete).toHaveBeenCalledWith('/api/v1/project', { params: { workflow: 'rdf' } })
       expect(project.workflow).toBe('rdf')
       expect(sessionStorage.getItem('flyover.workflow')).toBe('rdf')
       expect(project.picker.open).toBe(false)
@@ -440,26 +463,25 @@ describe('the project store', () => {
   })
 
   describe('continuing with the project this browser remembers', () => {
-    function serveStoreStart() {
-      api.post.mockImplementation(async (url) => {
-        if (url !== '/api/v1/project/store-start') throw new Error(url)
-        return { data: { state: 'starting', reachable: false, reason: '', store: PROJECT_STORE } }
-      })
+    function storeChecks() {
+      return api.get.mock.calls.filter(([url]) => url === '/api/v1/project/store-status').length
     }
 
-    it('only makes sure the store runs on a server that still has it', async () => {
+    it('sends nothing again to a server that still has it, and asks where its store stands', async () => {
       holdProject('t1')
       serve({ project: details('t1') })
-      serveStoreStart()
       const reset = vi.spyOn(useSuggestionsStore(), 'resetMarks')
       const project = useProjectStore()
       await project.init()
+      await vi.waitFor(() => expect(project.storeStatus.checking).toBe(false))
+      const before = storeChecks()
 
       const result = await project.continueWithProject()
 
-      expect(api.post).toHaveBeenCalledWith('/api/v1/project/store-start')
       expect(api.put).not.toHaveBeenCalled()
-      expect(project.storeStatus.state).toBe('starting')
+      expect(api.post).not.toHaveBeenCalled()
+      expect(storeChecks()).toBe(before + 1)
+      expect(project.storeStatus.checking).toBe(false)
       expect(project.workflow).toBe('rdf')
       expect(reset).not.toHaveBeenCalled()
       expect(result).toEqual({ storeChanged: false })
@@ -479,6 +501,7 @@ describe('the project store', () => {
         fileName: 'aya.jsonld',
         sourceUrl: '',
         token: 't1',
+        workflow: 'rdf',
       })
       expect(project.store).toEqual(PROJECT_STORE)
       expect(project.workflow).toBe('rdf')
@@ -545,6 +568,42 @@ describe('the project store', () => {
       expect(api.post).not.toHaveBeenCalled()
     })
 
+    it('is the one each choice names to the server, and entered once the server has it', async () => {
+      // Only RDF is built, but nothing in a choice is RDF's own.
+      const project = useProjectStore()
+      await project.init()
+
+      await project.continueWithoutProject({ workflow: 'csv' })
+      expect(api.delete).toHaveBeenLastCalledWith('/api/v1/project', {
+        params: { workflow: 'csv' },
+      })
+      expect(project.workflow).toBe('csv')
+
+      await project.openProject(MAP, { workflow: 'omop' })
+      expect(api.put.mock.lastCall[1].workflow).toBe('omop')
+      expect(project.workflow).toBe('omop')
+
+      await project.leaveProject({ workflow: 'omop' })
+      expect(api.delete).toHaveBeenLastCalledWith('/api/v1/project', {
+        params: { workflow: 'omop' },
+      })
+    })
+
+    it("is the tab's for a choice that names none, as a step's upload makes", async () => {
+      inRdf()
+      const project = useProjectStore()
+      await project.init()
+      api.delete.mockClear()
+
+      await project.openProject(MAP)
+      await project.leaveProject()
+
+      expect(api.put.mock.lastCall[1].workflow).toBe('rdf')
+      expect(api.delete).toHaveBeenLastCalledWith('/api/v1/project', {
+        params: { workflow: 'rdf' },
+      })
+    })
+
     it('can be entered again after an exit', async () => {
       inRdf()
       const project = useProjectStore()
@@ -561,12 +620,139 @@ describe('the project store', () => {
       const project = useProjectStore()
       await project.init()
 
-      project.openPicker('enter', { target: '/rdf' })
-      expect(project.picker).toEqual({ open: true, mode: 'enter', target: '/rdf' })
+      project.openPicker('enter', { workflow: 'rdf', target: '/rdf' })
+      expect(project.picker).toEqual({ open: true, mode: 'enter', workflow: 'rdf', target: '/rdf' })
 
+      // Inside a workflow, the pop-up is for the tab's.
       project.closePicker()
+      project.enterWorkflow('rdf')
       project.openPicker('switch')
-      expect(project.picker).toEqual({ open: true, mode: 'switch', target: null })
+      expect(project.picker).toEqual({ open: true, mode: 'switch', workflow: 'rdf', target: null })
+    })
+  })
+
+  describe('what a user left, for the home page', () => {
+    // The server's answer with the choice it keeps: its route and workflow.
+    function serveChosen(project = null, workflow = 'rdf') {
+      serve({ project })
+      const answerStatus = api.get.getMockImplementation()
+      api.get.mockImplementation(async (url) =>
+        url === '/api/v1/project' ? { data: chosen(project, workflow) } : answerStatus(url)
+      )
+    }
+
+    it('is nothing on a first visit', async () => {
+      const project = useProjectStore()
+      await project.init()
+
+      expect(project.lastWorkflow).toBe(null)
+      expect(project.serverWorkflow).toBe(null)
+      expect(project.resumeWorkflow).toBe(null)
+      expect(project.resumeProject).toBe(null)
+    })
+
+    it('is the workflow the browser was last in, kept past the tab', async () => {
+      const project = useProjectStore()
+      await project.init()
+
+      project.enterWorkflow('rdf')
+      project.exitWorkflow()
+
+      expect(project.workflow).toBe(null)
+      expect(project.lastWorkflow).toBe('rdf')
+      expect(project.resumeWorkflow).toBe('rdf')
+      expect(localStorage.getItem('flyover.lastWorkflow')).toBe('rdf')
+
+      // Another tab of the same browser, later.
+      project.stopStatusChecks()
+      setActivePinia(createPinia())
+      sessionStorage.clear()
+      expect(useProjectStore().resumeWorkflow).toBe('rdf')
+    })
+
+    it('comes with the project this browser remembers for that workflow', async () => {
+      localStorage.setItem('flyover.lastWorkflow', 'rdf')
+      holdProject('t1')
+      serveChosen(details('t1'))
+      const project = useProjectStore()
+      await project.init()
+
+      expect(project.resumeWorkflow).toBe('rdf')
+      expect(project.resumeProject).toMatchObject({ name: 'AYA mapping', token: 't1' })
+      // A tab on the home page sends the server nothing.
+      expect(api.put).not.toHaveBeenCalled()
+      expect(api.delete).not.toHaveBeenCalled()
+    })
+
+    it('comes without a project that is for another workflow', async () => {
+      localStorage.setItem('flyover.lastWorkflow', 'rdf')
+      const project = useProjectStore()
+      await project.init()
+      project.project = details('t1', { targetStandard: 'omop' })
+
+      expect(project.resumeWorkflow).toBe('rdf')
+      expect(project.resumeProject).toBe(null)
+    })
+
+    it("is the remembered project's workflow in a browser that kept no last one", async () => {
+      holdProject('t1')
+      serve({ project: details('t1') })
+      const project = useProjectStore()
+      await project.init()
+
+      expect(project.lastWorkflow).toBe(null)
+      expect(project.resumeWorkflow).toBe('rdf')
+      expect(project.resumeProject).toMatchObject({ token: 't1' })
+    })
+
+    it("is the workflow the server's choice is for in a browser that knows nothing", async () => {
+      serveChosen(null, 'rdf')
+      const project = useProjectStore()
+      await project.init()
+
+      expect(project.route).toBe('standard')
+      expect(project.serverWorkflow).toBe('rdf')
+      expect(project.resumeWorkflow).toBe('rdf')
+      expect(project.resumeProject).toBe(null)
+    })
+
+    it('follows the workflow the server answers a choice with', async () => {
+      const project = useProjectStore()
+      await project.init()
+      expect(project.serverWorkflow).toBe(null)
+
+      await project.continueWithoutProject({ workflow: 'rdf' })
+
+      expect(project.serverWorkflow).toBe('rdf')
+      expect(project.lastWorkflow).toBe('rdf')
+    })
+
+    it('is read again when another tab changed things', async () => {
+      const project = useProjectStore()
+      await project.init()
+      // The other tab entered RDF.
+      localStorage.setItem('flyover.lastWorkflow', 'rdf')
+
+      await FakeChannel.all[0].onmessage({ data: { type: 'project-changed' } })
+
+      expect(project.lastWorkflow).toBe('rdf')
+      expect(project.workflow).toBe(null)
+    })
+
+    it('does without storage that is blocked', async () => {
+      const blocked = () => {
+        throw new Error('blocked')
+      }
+      vi.stubGlobal('localStorage', { getItem: blocked, setItem: blocked })
+      const project = useProjectStore()
+
+      project.enterWorkflow('rdf')
+
+      // Known for as long as the page lives; the next visit starts without.
+      expect(project.lastWorkflow).toBe('rdf')
+      expect(project.resumeWorkflow).toBe('rdf')
+      setActivePinia(createPinia())
+      expect(useProjectStore().lastWorkflow).toBe(null)
     })
   })
 
@@ -799,29 +985,31 @@ describe('the project store', () => {
       expect(rows.get('semantic_map').data).toEqual(MAP)
     })
 
-    it('waits, once opened, until the store it moved to has started', async () => {
+    it('waits, once opened, until Flyover knows where the store it moved to stands', async () => {
       checks()
       const project = await openStore({ withProject: false })
       const getStatus = api.get.getMockImplementation()
-      // The server says the store starts until it answers.
-      let state = 'starting'
+      // The store's answer is on its way until the test lets it arrive.
+      let answerNow = null
       api.get.mockImplementation(async (url) => {
         if (url !== '/api/v1/project/store-status') return getStatus(url)
-        return { data: { state, reachable: state === 'reachable', reason: '', store: PROJECT_STORE } }
+        await new Promise((resolve) => (answerNow = resolve))
+        return { data: { state: 'reachable', reachable: true, reason: '', store: PROJECT_STORE } }
       })
-      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
       let done = null
 
       project.planUpload(MAP, 'aya.jsonld').then((plan) => (done = plan))
       await vi.waitFor(() => expect(project.uploadQuestion).not.toBe(null))
       project.answerUpload('open')
-      await vi.advanceTimersByTimeAsync(STORE_START_CHECK_MS * 3)
+      await vi.waitFor(() => expect(answerNow).not.toBe(null))
+      await flushPromises()
       expect(done).toBe(null)
-      expect(project.storeStatus.state).toBe('starting')
 
-      state = 'reachable'
-      await vi.advanceTimersByTimeAsync(STORE_START_CHECK_MS)
-      expect(done).toEqual({ go: true, opened: true, storeChanged: true })
+      answerNow()
+      await vi.waitFor(() =>
+        expect(done).toEqual({ go: true, opened: true, storeChanged: true })
+      )
+      expect(project.storeStatus.state).toBe('reachable')
     })
 
     it('without a project, leaves a map no project can take to the step, as before', async () => {
@@ -1024,70 +1212,61 @@ describe('the project store', () => {
   describe('the store, once a user chooses', () => {
     // A server that reports where its store stands, one answer after the
     // other (the last one repeats), and that may have forgotten a choice.
-    function serveStates(states, { route = null } = {}) {
+    function serveStates(states, { route = null, workflow = route ? 'rdf' : null } = {}) {
       const answers = [...states]
-      let current = route
+      let current = { route, workflow }
+      const described = () => ({
+        project: null,
+        ...current,
+        store: CONFIGURED,
+        configuredStore: CONFIGURED,
+      })
       api.get.mockImplementation(async (url) => {
-        if (url === '/api/v1/project') {
-          return {
-            data: { project: null, route: current, store: CONFIGURED, configuredStore: CONFIGURED },
-          }
-        }
+        if (url === '/api/v1/project') return { data: described() }
         const state = answers.length > 1 ? answers.shift() : answers[0]
         return { data: { state, reachable: state === 'reachable', reason: '', store: CONFIGURED } }
       })
-      api.delete.mockImplementation(async () => {
-        current = 'standard'
-        return {
-          data: { project: null, route: current, store: CONFIGURED, configuredStore: CONFIGURED },
-        }
+      api.delete.mockImplementation(async (url, config) => {
+        current = { route: 'standard', workflow: config?.params?.workflow }
+        return { data: described() }
       })
     }
 
-    function storeChecks() {
-      return api.get.mock.calls.filter(([url]) => url === '/api/v1/project/store-status').length
-    }
-
     it('reads the states the server reports, waiting until someone chooses', async () => {
-      serveStates(['waiting', 'starting', 'reachable', 'none'])
+      serveStates(['waiting', 'unreachable', 'reachable', 'none'])
       const project = useProjectStore()
       await project.init()
       expect(project.storeStatus.state).toBe('waiting')
       expect(project.route).toBe(null)
 
-      for (const expected of ['starting', 'reachable', 'none']) {
+      for (const expected of ['unreachable', 'reachable', 'none']) {
         await project.refreshStoreStatus()
         expect(project.storeStatus.state).toBe(expected)
       }
     })
 
-    it('checks again soon while the store starts, then no more often than usual', async () => {
-      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date'] })
-      serveStates(['waiting', 'starting', 'starting', 'reachable'])
+    it('takes a state it does not know for what the answer says of reaching the store', async () => {
+      // A server of another version may name states this one has no word for.
+      serveStates(['waiting', 'starting', 'ready'])
       const project = useProjectStore()
       await project.init()
-      await project.continueWithoutProject()
-      expect(project.storeStatus.state).toBe('starting')
-      const before = storeChecks()
 
-      await vi.advanceTimersByTimeAsync(STORE_START_CHECK_MS)
-      expect(storeChecks()).toBe(before + 1)
-      expect(project.storeStatus.state).toBe('starting')
-      await vi.advanceTimersByTimeAsync(STORE_START_CHECK_MS)
+      await project.refreshStoreStatus()
+      expect(project.storeStatus.state).toBe('unreachable')
+
+      api.get.mockResolvedValue({ data: { state: 'ready', reachable: true, store: CONFIGURED } })
+      await project.refreshStoreStatus()
       expect(project.storeStatus.state).toBe('reachable')
-
-      await vi.advanceTimersByTimeAsync(STORE_START_CHECK_MS * 5)
-      expect(storeChecks()).toBe(before + 2)
     })
 
-    it("tells a server that forgot this tab's choice again, so its store starts", async () => {
+    it("tells a server that forgot this tab's choice again", async () => {
       inRdf()
-      serveStates(['starting'], { route: null })
+      serveStates(['reachable'], { route: null })
       const project = useProjectStore()
 
       await project.init()
 
-      expect(api.delete).toHaveBeenCalledWith('/api/v1/project')
+      expect(api.delete).toHaveBeenCalledWith('/api/v1/project', { params: { workflow: 'rdf' } })
       expect(project.route).toBe('standard')
       expect(project.picker.open).toBe(false)
     })
@@ -1102,6 +1281,17 @@ describe('the project store', () => {
       expect(project.storeStatus.state).toBe('waiting')
     })
 
+    it('tells a server that works in another workflow which one this tab is in', async () => {
+      inRdf()
+      serveStates(['reachable'], { route: 'standard', workflow: 'omop' })
+      const project = useProjectStore()
+
+      await project.init()
+
+      expect(api.delete).toHaveBeenCalledWith('/api/v1/project', { params: { workflow: 'rdf' } })
+      expect(project.route).toBe('standard')
+    })
+
     it('leaves a server that knows the choice as it is', async () => {
       inRdf()
       serveStates(['reachable'], { route: 'standard' })
@@ -1111,116 +1301,26 @@ describe('the project store', () => {
       expect(api.delete).not.toHaveBeenCalled()
     })
 
-    it('starts a store someone stopped when the user asks, and follows it', async () => {
-      serveStates(['stopped'], { route: 'standard' })
-      api.post.mockImplementation(async (url) => {
-        if (url !== '/api/v1/project/store-start') throw new Error(url)
-        return { data: { state: 'starting', reachable: false, reason: '', store: CONFIGURED } }
-      })
-      const project = useProjectStore()
-      await project.init()
-      await vi.waitFor(() => expect(project.storeStatus.state).toBe('stopped'))
-
-      await project.startStore()
-
-      expect(api.post).toHaveBeenCalledWith('/api/v1/project/store-start')
-      expect(project.storeStatus).toEqual({ state: 'starting', reason: '', checking: false })
-    })
-
-    it('knows whether Flyover runs the store, from every answer about it', async () => {
-      serveStates(['reachable'], { route: 'standard' })
-      const project = useProjectStore()
-      await project.init()
-      await vi.waitFor(() => expect(project.storeStatus.state).toBe('reachable'))
-      expect(project.storeManaged).toBe(false)
-
-      api.get.mockImplementation(async (url) => {
-        if (url === '/api/v1/project') {
-          return { data: { project: null, route: 'standard', store: CONFIGURED, configuredStore: CONFIGURED } }
-        }
-        return { data: { state: 'reachable', reachable: true, reason: '', managed: true, store: CONFIGURED } }
-      })
-      await project.refreshStoreStatus()
-
-      expect(project.storeManaged).toBe(true)
-    })
-
-    it('stops the store when the user asks, as they leave, and follows it', async () => {
-      serveStates(['reachable'], { route: 'standard' })
-      api.post.mockImplementation(async (url) => {
-        if (url !== '/api/v1/project/store-stop') throw new Error(url)
-        return {
-          data: {
-            state: 'stopped',
-            reachable: false,
-            reason: 'The RDF store is not running.',
-            managed: true,
-            store: CONFIGURED,
-          },
-        }
-      })
-      const project = useProjectStore()
-      await project.init()
-      await vi.waitFor(() => expect(project.storeStatus.state).toBe('reachable'))
-
-      await project.stopStore()
-
-      expect(api.post).toHaveBeenCalledWith('/api/v1/project/store-stop')
-      expect(project.storeStatus).toEqual({
-        state: 'stopped',
-        reason: 'The RDF store is not running.',
-        checking: false,
-      })
-    })
-
-    it('hands a refused stop to the one asking, and keeps what it knew', async () => {
-      serveStates(['reachable'], { route: 'standard' })
-      api.post.mockRejectedValue({ response: { status: 502, data: { error: 'Docker is busy' } } })
-      const project = useProjectStore()
-      await project.init()
-      await vi.waitFor(() => expect(project.storeStatus.state).toBe('reachable'))
-
-      await expect(project.stopStore()).rejects.toBeTruthy()
-
-      expect(project.storeStatus).toEqual({ state: 'reachable', reason: '', checking: false })
-    })
-
-    it('says so when the store cannot be started, and keeps what it knew', async () => {
-      serveStates(['stopped'], { route: 'standard' })
-      api.post.mockRejectedValue({ response: { status: 409, data: { error: 'Choose first.' } } })
-      const project = useProjectStore()
-      await project.init()
-      await vi.waitFor(() => expect(project.storeStatus.state).toBe('stopped'))
-
-      await project.startStore()
-
-      expect(project.storeStatus.state).toBe('stopped')
-      expect(project.storeStatus.checking).toBe(false)
-      expect(useStatusStore().messages.at(-1).text).toBe(
-        'Flyover could not start the store: Choose first.'
-      )
-    })
-
-    it('lets a step wait until a fresh answer says the store has settled', async () => {
+    it('lets a step wait for a fresh answer about the store', async () => {
       serveStates(['reachable'], { route: 'standard' })
       const project = useProjectStore()
       await project.init()
       await vi.waitFor(() => expect(project.storeStatus.checking).toBe(false))
-      let state = 'starting'
-      api.get.mockImplementation(async () => ({
-        data: { state, reachable: state === 'reachable', reason: '', store: CONFIGURED },
-      }))
-      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+      let answerNow = null
+      api.get.mockImplementation(async () => {
+        await new Promise((resolve) => (answerNow = resolve))
+        return { data: { state: 'unreachable', reachable: false, reason: '', store: CONFIGURED } }
+      })
       let settled = null
 
       // The store answered before; what counts is a fresh answer.
       project.whenStoreReady().then((answer) => (settled = answer))
-      await vi.advanceTimersByTimeAsync(STORE_START_CHECK_MS * 3)
+      await vi.waitFor(() => expect(answerNow).not.toBe(null))
+      await flushPromises()
       expect(settled).toBe(null)
 
-      state = 'unreachable'
-      await vi.advanceTimersByTimeAsync(STORE_START_CHECK_MS)
-      expect(settled).toBe('unreachable')
+      answerNow()
+      await vi.waitFor(() => expect(settled).toBe('unreachable'))
     })
   })
 
@@ -1315,7 +1415,7 @@ describe('the project store', () => {
       await FakeChannel.all[0].onmessage({ data: { type: 'project-changed' } })
 
       // The pop-up stays, now offering the project first (see ProjectPicker).
-      expect(project.picker).toEqual({ open: true, mode: 'enter', target: null })
+      expect(project.picker).toEqual({ open: true, mode: 'enter', workflow: 'rdf', target: null })
       expect(project.name).toBe('AYA mapping')
       expect(project.workflow).toBe(null)
       expect(api.put).not.toHaveBeenCalled()
